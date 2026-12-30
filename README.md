@@ -5,7 +5,7 @@
 
 **[Operator guide and disk reclamation](reports/p150-final.md)** — Only two STQ 2.250 bpw modes remain. With hardware permission, use `scripts/serve_p150.sh --mode stq225-dual` for the RTX 5090 and both serial-bound P150a cards ([Phase 22](reports/p150-phase22.md), requires the 71.454 GiB Home stripe plus the ResourceVol pack), or `--mode stq225-stock` for the 5090 alone. Both accept 8192 or 262144 context, `--port`, `--api-key-file` and `--check`. **Dual `--check` actively exercises both cards** using the automatic [Phase 21 canary](reports/p150-phase21.md); `scripts/check_p150.sh` runs it standalone. Preset 2 retired `speed2`, `mxfp4-dual` and `mxfp4-stock`. Earlier results below are historical.
 
-**[Phase 10b: fast loaders deployed](reports/p150-phase10.md).** Concurrent dual-card writes cut `speed2` launcher Ready from 112.50 to **44.88 s**. All six upgraded modes passed live checks. Weight and reduction parity passed; greedy outputs are not repeatable even on the old binary. Adaptive DSpark stays unchanged.
+**[Phase 10b: fast loaders deployed](reports/p150-phase10.md).** Pipelined loader plus concurrent dual-card writes cut `speed2` launcher Ready from 112.50 to **44.88 s** (concurrency alone cut `67.68 → 44.49 s` in a separate audit). All six upgraded modes passed live checks. Weight and reduction parity passed; greedy outputs are not repeatable even on the old binary. Adaptive DSpark stays unchanged.
 
 **[Phase 9: dual P150a](reports/p150-phase9.md).** After the operator rescan, both cards passed qualification. A owns even layers and B odd layers. Two cards improved warm IQ1_M decode **81.33 → 100.31 tok/s** and IQ2 **47.72 → 63.25 tok/s**. With the previous loader startup took 43–44 s longer; dual IQ1_M passed 21/48 vs the earlier single 25/48. The 5090-only `iq2-stock` scored 30/48.
 
@@ -19,7 +19,7 @@
 
 **[Phase 7: IQ2 comparison](reports/p150-phase7.md).** IQ2 hot improved warm decode **33.17 → 48.17 tok/s (+45.2%)**, but passed **23/48** vs **30/48** for IQ2 stock. IQ1_M hot was fastest in Phase 7 at **81.33 tok/s**. The observed quality leader was IQ2 stock, not the hot configuration.
 
-**[Engine A decision: keep stock ISTA IQ1_M + IQ4_NL](reports/engine-a-decision.md).** Q6_K Engram maintained warm coding speed (59.47 vs 58.99 tok/s) but did not improve generated answers (93 vs 94 correct across 96 prompts in two orders). See the [inference milestones](research/inference.md) and [research portfolio](research/portfolio.md) for context and deferred ideas.
+**[Engine A decision: keep stock ISTA IQ1_M + IQ4_NL](reports/engine-a-decision.md).** Q6_K Engram maintained warm coding speed (59.47 vs 58.99 tok/s) but did not improve generated answers (93/192 vs 94/192 correct across 96 prompts in two orders). See the [inference milestones](research/inference.md) and [research portfolio](research/portfolio.md) for context and deferred ideas.
 
 - [Architecture trade-offs](architecture-search.md) — ownership, placement, communication and scheduling.
 - [Constraints to challenge](research/constraint-breaking.md) — quantization, runtime, alternative workloads and quality.

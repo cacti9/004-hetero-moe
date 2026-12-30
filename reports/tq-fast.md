@@ -1,0 +1,28 @@
+# T064 — trusted TQ1_75 expansion, offline Blackhole screen
+
+**Use `tile<true,false>` for unchanged T058 pairs if the tables fit; keep pre-expanded BFP2_B as the latency control.** The fastest standalone object (`true,true`) needs a different host encoding and still costs 179,840 instructions per gate worker before transfers. No single-reader speedup established. No device, firmware, linked kernel or third-party QB2 execution.
+
+## Contract and variants
+
+[`fast.hpp`](../probes/tq_fast/fast.hpp) consumes one 224-byte half of the [T058](ista-qb2-bridge.md) pair and produces 80 aligned little-endian words (16 exponent, 64 payload). One worker takes both halves in order. Disjoint valid memory required; after DMA completion and before publishing the output. No length or integrity checks on the fast path; invalid trit bytes can index beyond a table. Validate the **entire** original stream on host with [T058 `pairs`](../probes/ista_qb2/expand.cpp), check identity separately, discard on failure, keep validated bytes immutable. Never dispatch on untrusted input. No fallible exit mid-CB pipeline.
+
+* `S=0` uses one 243-word ternary LUT; `S=1` uses three pre-shifted copies (0/10/20 bits). Each row ORs three contributions with a two-bit sign/magnitude tail. Remainders are converted together. No unaligned word loads or data-dependent branches.
+* `T=0` takes original bytes. Four row-nonzero bits, spaced eight bits apart, multiply the group's exponent without carry. Simply repeating the exponent is **wrong** for 33 gate, 26 up, 18 down rows in these files, even if numerical values would agree.
+* `T=1` is an **optional, incompatible** same-size derivative. After successful validation, [`retag`](../probes/tq_fast/test.cpp) on a private copy replaces a zero tail by reserved value 3 iff all three associated code bytes are zero. Keep the variant explicit; never feed this stream to the original validator or direct decoder, or original bytes to the tagged decoder. A 256-word metadata LUT holds the four replication bits plus four converted tails in otherwise unused bits. No exponent approximation. Version and integrity-protect any persisted derivative; the test derives it in memory only.
+
+## Evidence and reproduction
+
+From lab root: `bash probes/tq_fast/build.sh`. See [test output](../.scratch/T064/test.txt), [counts](../.scratch/T064/counts.txt) and [compiler](../.scratch/T064/compiler.txt). Checks all six file digests against [T058 manifest](../.scratch/T058/manifest.json). Native C++ compared **all four** variants against the checked T058 expansion and every saved `.bfp2` page (11,520 per role; 34,560 total), exact including exponent plane. The saved pages are K-major, unlike the paired traversal; use `2*((kt/2)*Nt+nt)+kt%2` with integer division and Nt=72/72/160. No model or packer rerun. All 66,562 synthetic pages passed: two all-zero pages, 256 tagged patterns × 244 pages (code sweep, tail-only and single-code cases, exponents 7/254), 4,096 deterministic mixed pages. Nine bad lengths/capacity/encoding cases rejected by host only. Also passed native `-O1 -fsanitize=address,undefined -fno-sanitize-recover=all` ([output](../.scratch/T064/sanitized.txt)). Not a target execution test.
+
+Standalone SFPI 8.5.0 `riscv-tt-elf-g++ -mcpu=tt-bh -O3 -std=c++17 -fno-exceptions -fno-rtti -ffreestanding -c` per [build](../probes/tq_fast/build.sh). [`count.py`](../probes/tq_fast/count.py) counts unlinked objdump instructions, one per mnemonic including `sh2add`, `mul`, pointer updates, spills, prologue/return. Each inspected object has a single backward `bne` (src += 56 until src+224); face range inclusive counted four times, rest once. No call-site cost. Numbers apply to this object shape only; inlining/link relaxation can change them.
+
+|S,T asm|text / tables B|face range|inst/face|inst/tile|inst/160 tiles|Ginst/s needed|µs at 800M inst/s|
+|---|---:|---|---:|---:|---:|---:|---:|
+|[0,0](../.scratch/T064/s0t0.asm)|1440 / 972|30–57c hex|340|1380|220800|1.355|276.0|
+|[1,0](../.scratch/T064/s1t0.asm)|1352 / 2916|4c–518|308|1262|201920|1.239|252.4|
+|[0,1](../.scratch/T064/s0t1.asm)|1328 / 1996|48–504|304|1244|199040|1.221|248.8|
+|[1,1](../.scratch/T064/s1t1.asm)|1232 / 3940|60–49c|272|1124|179840|1.104|224.8|
+
+[T062 r1 M8](gate-m8-device.md) p50 162.961 µs is a comparison window, not time exclusively available to the reader. [T058 checked loop](tq-expansion-budget.md) alone required ≥343,040 instructions/worker. Even removing all non-loop instructions here, the best four-face body needs 174,080/worker. At an illustrative 800 MHz and one instruction/cycle only 130,369 instructions fit. AICLK does **not** establish RISC frequency or IPC. Loads, dependencies and L1 bank conflicts may dominate: even S1T1 has 442 loads and 90 stores/tile including stack. No cycle, throughput or hardware bound inferred.
+
+At that illustrative rate budget **at least two concurrent decoders per worker** or further redesign for latency; hiding transfers alone cannot fit. Two ideal balanced S1T1 halves would cost 112.4 µs before synchronization. Consider disjoint even/odd tile destinations with one ordered publisher, not racing CB producers. BRISC/NCRISC roles, NoC work, handoff and CB ownership still need design. Check linked code, local data/stack limits and actual table placement (do not assume 3940 B fits in private memory); budget replicated or explicitly staged L1 tables plus 448 B input and 640 B output per in-flight pair, alignment, other CBs and buffering. Reader integration must respect Metalium address-space/volatile and DMA visibility rules. Given [only ~11.5% requested-byte savings](tq-expansion-budget.md) for M8 gate, capacity is the stronger motivation pending a separately authorized comparison.

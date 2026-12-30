@@ -1,0 +1,31 @@
+004-hetero-moe
+Copyright 2026 cacti9
+
+This repository contains original lab probes, benchmark supervisors, patches,
+and engineering reports by cacti9, licensed under the Apache License,
+Version 2.0 (see LICENSE).
+
+================================================================================
+Upstream & Third-Party Notices
+
+1. Bare-metal Blackhole firmware patches (probes/bh_p150/, probes/bh_nano/)
+   build on bh-gsq-tp4 from yunsooJ/DeepSeek-V4.1-Flash-1214-GSQ-RCO-QB2
+   (Apache-2.0), which itself includes the following upstream NOTICE:
+
+   tt-lab
+   Copyright 2026 Tenstorrent USA, Inc.
+   Licensed under the Apache License, Version 2.0.
+
+   Third-Party Dependencies noted by upstream:
+   make.py (https://github.com/mjcraighead/make-py)
+   Copyright (c) 2012-2026 Matt Craighead (MIT License).
+
+2. Host CUDA engine patches target Basalt (https://github.com/jesdga95/basalt):
+   Copyright (c) 2026 Jesús Gulfo (MIT License).
+
+3. Architectural reference consulted (no code vendored):
+   SunandBean/heterogeneous-inference (MIT License).
+
+4. Open-weight models evaluated (weights are NOT distributed in this repo):
+   DeepSeek-V4.1-Flash, Mistral 5 Nano Preview (Mistral 5 Ecosystem
+   Open-Weight License), ISTA-DASLab GSQ-RCO packs.

@@ -1,0 +1,685 @@
+--- a/src/models/mistral5/experts.cpp
++++ b/src/models/mistral5/experts.cpp
+@@ -363,7 +363,7 @@
+     p.width = g.n_latent;
+     p.rows_cap = rows_cap;
+     p.pairs = rows_cap * g.n_used;
+-    p.learn_layers = g.n_moe;
++    p.learn_layers = n_layers;   // no learning; size scratch for the local tier only
+     int dev = 0;
+     if (cudaGetDevice(&dev) == cudaSuccess)
+         (void) cudaDeviceGetAttribute(&p.sm_count, cudaDevAttrMultiProcessorCount, dev);
+@@ -404,7 +404,7 @@
+     // RAM promotions can wait for several merges, saving external event nodes in the graph.
+     // Keep peer refills, file-backed refills and doorbell order unchanged, with a release at every layer so
+     // disk-backed reads start immediately after layer 0 and overlap all but the final layer.
+-    p.learn_layers = g.n_moe;
++    p.learn_layers = n_layers;   // no learning; size scratch for the local tier only
+     p.layers_per_event = tier.peers().empty() && !tier.reads_open() ? 4 : 1;
+     p.done_ev.assign((size_t) ((p.learn_layers + p.layers_per_event - 1) / p.layers_per_event), nullptr);
+     for (cudaEvent_t& e : p.done_ev)
+@@ -424,13 +424,13 @@
+         if (err.empty()) err = "mistral5: cannot write the expert tables";
+         return nullptr;
+     }
+-    // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
+-    p.off = true;
+-    if (p.off) {
+-        p.server = std::thread([&p] { p.serve(); });
+-        basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
+-                          tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
++    if (n_layers != 1 || !tier.frozen() || !tier.peers().empty() || !p.residency.all_on_card) {
++        err = "Nano: expected one frozen, fully resident MTP layer";
++        return nullptr;
+     }
++    // No CPU doorbell, promotions, peer copies or choice logging. The MTP
++    // projection still uses the stock native layout and the table at index 0.
++    p.off = false;
+     return out;
+ }
+ 
+--- a/src/models/mistral5/model.cpp
++++ b/src/models/mistral5/model.cpp
+@@ -1,6 +1,5 @@
+-// src/models/mistral5/model.cpp - loads a Mistral 5 pack: the dense weights to the main card, the embedding to mapped host
+-// memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
+-// many as the rest of it holds and the others in RAM.
++// N1: main routed banks external; local tier contains only the separate MTP ordinal.
++#include "nano_bridge.hpp"
+ #include "models/mistral5/model.hpp"
+ 
+ #include "models/mistral5/experts.hpp"
+@@ -118,6 +117,7 @@
+ Mistral5Model::Mistral5Model() = default;
+ 
+ Mistral5Model::~Mistral5Model() {
++    nano_bridge::peer.stop(this);   // synchronous forward has no outstanding peer work
+     if (tp2_) {   // the second card's work on its own thread, then the first card's, then the pair's sync objects
+         tp_abort_all();
+         if (stream_[0]) cudaStreamSynchronize(stream_[0]);
+@@ -396,16 +396,20 @@
+     if (req.paths.empty()) return {model::Status::Error, "mistral5: no model path"};
+     std::string err;
+     const std::string& path = req.paths.front();
++    if (path != nano_bridge::pack_path) return {model::Status::Error, "Nano: unexpected pack path"};
+     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
+-    if (!req.adapters.empty()) {   // read before any weight moves
+-        if (req.gpus.mode == program::GpuMode::Tensor) return {model::Status::Error, core::refuse_settings(kNoAdapters)};
+-        if (!bank_.read(adapter_places(pack_.geo), req.adapters, err)) return {model::Status::Error, core::refuse_settings("--adapter: " + err)};
+-        pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
+-    }
++    const Geometry& nano = pack_.geo;
++    if (req.gpus.mode != program::GpuMode::One || req.gpus.cards.size() > 1 || req.paths.size() != 1 ||
++        !nano_bridge::supported(req.sessions, req.spec) || req.vision || !req.adapters.empty() ||
++        req.expert_cache > 0 || req.diag_tier_vram >= 0 || req.diag_tier_ram >= 0)
++        return {model::Status::Error, "Nano requires one GPU, 1..8 slots, --spec 0 or 4, text only, no tier overrides or adapters"};
++    if (nano.n_moe != nano_bridge::decoder_layers || nano.mtp_layers != 1 || nano.mtp_depth < 3 ||
++        nano.n_embd != 3072 || nano.n_expert != 512 || nano.n_used != nano_bridge::routes ||
++        nano.n_latent != nano_bridge::latent || nano.n_ff_exp != 4096 || nano.clamp != 16.f ||
++        !std::isfinite(nano.routed_scale) || nano.routed_scale != 3.16f || pack_.experts.size() != 29)
++        return {model::Status::Error, "Nano: incompatible decoder, MTP, clamp or routed scale"};
+     flags_ = req;
+-    // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
+-    // (idea from #3131 by Amekn)
+-    if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
++    flags_.diag_tier_frozen = true;
+     cudaGetDevice(&device_);
+     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+     const Geometry& g = pack_.geo;
+@@ -429,6 +433,9 @@
+     }
+     fd_ = platform::open_fd_utf8(path);
+     if (fd_ < 0) return fail("cannot open " + path);
++    struct stat pack_stat{};
++    if (::fstat(fd_, &pack_stat) != 0 || !nano_bridge::matches_manifest(pack_stat))
++        return fail("Nano: pack size/mtime does not match bank manifest");
+     const int file = reads.file_fd(fd_);
+     if (tensor) return plan_tp2(req, reads, file);
+     const int64_t E = g.n_embd, V = g.n_vocab;
+@@ -513,6 +520,15 @@
+         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
+             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+ 
++    // Descriptor and layout validation above still see all ordinals. No main
++    // expert goes to LoadPlan, the tier, host cache, prompts or a peer GPU.
++    // Retain the original section-relative byte offset for ordinal 28.
++    const uint64_t stride = pack_.experts.front().blob_bytes * g.n_expert;
++    if (pack_.experts_range.bytes != stride * pack_.experts.size()) return fail("Nano: invalid experts size");
++    for (size_t i = 0; i < pack_.experts.size(); ++i)
++        if (pack_.experts[i].offset != stride * i) return fail("Nano: unexpected expert ordinal offsets");
++    pack_.experts.erase(pack_.experts.begin(), pack_.experts.begin() + nano_bridge::decoder_layers);
++
+     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
+     if (req.vision) {
+         if (!g.vision) return fail("--vision: the pack has no image encoder");
+@@ -538,7 +554,8 @@
+     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
+     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
+     // then every slot's state is left free at the start.
+-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
++    Sizing sz = size_start(g, kv_, mtp_, drafts_, want, flags_, pack_.experts, free_b);
++    sz.prompt_room = 0;   // prompts always use direct windows; never stage a layer
+     slots_ = sz.slots;
+     batch_rows_ = sz.batch_rows;
+     verify_rows_ = sz.verify_rows;
+@@ -554,7 +571,7 @@
+                                                             " MiB available; lower --max-context or use --kv int8")};
+     ctx_ = want;
+     // the verify head's 2-bit copy (mx_vhead), before the tier takes the card
+-    if (vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
++    if (vhead_bytes(g, pack_.experts, sz, g.n_expert, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
+         const size_t pb = basalt::kernels::mx_vproxy_bytes((int) E, V);
+         vproxy_[0] = static_cast<uint8_t*>(device_buf(pb));
+         vhead_scr_ = vproxy_[0] ? device_buf(basalt::kernels::mx_vhead_scratch_bytes()) : nullptr;
+@@ -565,7 +582,7 @@
+     uint64_t on_card = 0;
+     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
+     const int layers = (int) pack_.experts.size();
+-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
++    basalt::log::info("basalt mistral5", "Nano ordinals 0..27 external; weights: %.2f GiB on the card, MTP experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
+                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
+                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
+@@ -603,51 +620,21 @@
+     s.fd = fd_;
+     s.range = pack_.experts_range;
+     s.gpus = req.gpus;
+-    s.diag_tier_ram = req.diag_tier_ram;
+-    s.diag_tier_vram = req.diag_tier_vram;
+-    s.diag_tier_frozen = req.diag_tier_frozen;
+-    s.keep_homes = req.mmap_experts;
+-    if (req.mmap_experts) {
+-        s.diag_tier_ram = 0;   // keep VRAM homes pinned, back all off-card experts directly from MappedFile (0 pinned RAM)
+-        basalt::log::info("basalt mistral5", "mmap-experts: VRAM homes pinned, off-card experts backed by mmap (0 pinned RAM)");
+-    }
+-    s.vram_reserve_mib = reserve_mib_;   // the floor the tier's copies never grow into
+-    s.peer_reserve_mib = req.peer_reserve_mib;
+-    s.peer_reserves_mib = req.peer_reserves_mib;
+-    s.peer_split = req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
+-    // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
+-    if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
+-        req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && s.diag_tier_ram < 0) {
+-        const uint64_t unit = slot * layers;
+-        const uint64_t bytes = unit * (g.n_expert + 1);   // one swap spare per layer
+-        s.peer_prefill_reserve_bytes = core::host_vmm_peer_reserve(req.gpus.cards[1].device, req.peer_reserve_mib * kMiB, bytes, unit);
+-        if (s.peer_prefill_reserve_bytes)
+-            basalt::log::info(s.area.c_str(), "peer headroom for prompt copies: %.1f MiB extra",
+-                              (double) s.peer_prefill_reserve_bytes / kMiB);
+-    }
+-    s.expert_cache = req.expert_cache;
+-    s.resident_budget = req.resident_budget;
++    s.diag_tier_ram = 0;
++    s.diag_tier_frozen = true;
++    s.keep_homes = true;
++    s.vram_reserve_mib = reserve_mib_;
+     s.pool_workers = req.pool_workers;
+     s.pool_affinity = req.pool_affinity;
+     s.pool_affinity_given = req.pool_affinity_given;
+-    s.expert_profile = req.expert_profile;
++    // The engine fills in a shipped 29-layer profile. All 512 MTP homes
++    // are mandatory; no decoder rankings apply to the single local tier.
++    if (!req.expert_profile.empty()) basalt::log::info(s.area.c_str(), "Nano: ignoring routing profile (fixed placement)");
+     s.admit_uses = kAdmitUses;
+     s.claims_per_row = kClaimsPerRow;
+     s.victim_half_life = kVictimHalfLife;
+     s.admit_margin = kAdmitMargin;
+-    s.lead_copies = true;
+-    if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
+-        s.layer_weights.assign(std::begin(kLayerSlotWeights), std::begin(kLayerSlotWeights) + layers);
+-    if (g.mtp_layers > 0 && layers == g.n_moe) {   // no drafter: the profile still ranks the drafter's layer too, which the tier drops
+-        s.profile_layers = g.n_moe + 1;
+-        s.profile_layer_lo = 0;
+-    }
+-    s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
+     s.sparse_down = true;
+-    // The final layer is the drafter. Its weights keep the pack layout.
+-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+-        g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
+-        s.mxfp4_sector_layers = g.n_moe;
+     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
+                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+         cudaGetLastError();
+@@ -660,7 +647,11 @@
+     prompt_reserve_bytes_ = sizing.prompt_room;
+     const core::ExpertTier::Reserve res = tier_reserve(sizing);
+     if (!tier_->open(res, tier_rows_, reads, err)) return false;
+-    stage_experts_ = g.n_expert;
++    if (tier_->main_card_homes() != g.n_expert) {
++        err = "Nano needs all 512 MTP homes on the GPU";
++        return false;
++    }
++    stage_experts_ = 0;
+     return true;
+ }
+ 
+@@ -709,10 +700,11 @@
+ }
+ 
+ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+-    if (tp2_) return attach_tp2(sessions);
++    if (tp2_) return {model::Status::Error, "Nano: no TP"};
+     std::string err;
+     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
+         return {model::Status::Error, "mistral5: " + err};
++    if (!nano_bridge::peer.start(this)) return {model::Status::Error, "Nano: peer startup failed"};
+     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
+     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
+     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
+--- a/src/models/mistral5/session_decode.cpp
++++ b/src/models/mistral5/session_decode.cpp
+@@ -225,7 +225,7 @@
+     }
+     const core::ExpertTier* t = m_.tier();
+     if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
+-    return {lookups_, lookups_, 0, 0};
++    return {0, 0, lookups_, 0, lookups_};   // all decoder routes served by external peers
+ }
+ 
+ std::vector<Session::CardExperts> Session::experts_by_card() const {
+@@ -290,39 +290,15 @@
+     return {};
+ }
+ 
+-bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
+-    if (m_.tp2()) return false;   // the tensor pair's store keeps no per-card home map
+-    core::ExpertTier* const t = m_.tier();
+-    return core::tier_map({&t, 1}, total, homes, routed);
++bool Session::expert_map(int64_t&, std::vector<uint8_t>&, std::vector<uint32_t>&) {
++    return false;   // Basalt's GPU/CPU map cannot represent the external banks
+ }
+ 
+-// The share of the routed experts no card holds (tensor mode; the start's window policy). One card and peer report none.
+-double Session::off_card_expert_share() const {
+-    const TpExpertStore* t = m_.tp2() ? m_.tp_experts() : nullptr;
+-    const int64_t total = (int64_t) m_.pack().experts.size() * (int64_t) g_.n_expert;
+-    if (!t || total <= 0) return 0.0;
+-    return std::clamp((double) (total - t->gpu_slots()) / (double) total, 0.0, 1.0);
+-}
+-
+-// SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the
+-// ones it held.
+-model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
+-    if (m_.tp2()) return set_low_memory_tp2(low, expert_slots);
+-    std::string e;
+-    core::ExpertTier* t = m_.tier();
+-    if (!low) m_.experts()->set_parked(false);
+-    if (!sync_experts(e)) return {model::Status::Error, "mistral5: " + e};
+-    if (low) {
+-        t->lend_all();
+-    } else {
+-        if (!t->reclaim(e, true)) return {model::Status::Error, "mistral5: " + e};
+-        if (!m_.vram_loan()) t->grow();
+-    }
+-    if (!m_.experts()->prompt_begin(stream_, e) || cudaStreamSynchronize(stream_) != cudaSuccess)
+-        return {model::Status::Error, "mistral5: " + e};
+-    if (low) m_.experts()->set_parked(true);
+-    expert_slots = t->gpu_slots();
+-    return {};
++double Session::off_card_expert_share() const { return 1.0; }
++
++// No lending: MTP has pinned GPU homes, with no host mirror.
++model::Result Session::set_low_memory(bool, int64_t&) {
++    return {model::Status::NotImplemented, "Nano: fixed MTP homes; SLEEP/WAKE unsupported"};
+ }
+ 
+ }  // namespace basalt::models::mistral5
+--- a/src/models/mistral5/session_forward.cpp
++++ b/src/models/mistral5/session_forward.cpp
+@@ -1,6 +1,7 @@
+ // src/models/mistral5/session_forward.cpp - a Mistral 5 session's forward: a call's staging, the window's graph, the
+ // blocks' launches and the draw.
+ #include "models/mistral5/session_internal.hpp"
++#include "nano_bridge.hpp"
+ 
+ #include "basalt/core/window_sync.hpp"
+ #include "basalt/kernels/bf16_gemv.hpp"
+@@ -58,45 +59,10 @@
+     bool ok = true;
+     try {
+         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
+-        if (embeds) {
+-            replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+-            body(w_, rows, head, keys, true, -1, vhead);
+-        } else {
+-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
+-            auto it = graphs_.find(key);
+-            if (it != graphs_.end()) {
+-                ok = it->second.launch(stream_, err);
+-            } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+-                embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+-                body(w_, rows, head, keys, true, -1, vhead);
+-            } else {
+-                // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
+-                bool stale_bucket = false;
+-                for (const auto& kv : graphs_)
+-                    if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+-                if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
+-                core::CapturedGraph gr;
+-                ok = gr.begin(stream_, err);
+-                if (ok) {
+-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+-                    body(w_, rows, head, keys, true, -1, vhead);
+-                    using Priority = core::CapturedGraph::Priority;
+-                    ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
+-                }
+-                if (ok) {
+-                    graphs_.emplace(key, std::move(gr));
+-                } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
+-                    (void) cudaGetLastError();
+-                    err.clear();
+-                    (void) cudaStreamSynchronize(stream_);
+-                    evict_graphs();
+-                    nocapture_.insert(key);
+-                    embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
+-                    body(w_, rows, head, keys, true, -1, vhead);
+-                    ok = true;
+-                }
+-            }
+-        }
++        // Synchronous N1 D2H + peer + H2D is not capturable/replayable.
++        if (embeds) replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
++        else embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
++        body(w_, rows, head, keys, true, -1, vhead);
+     } catch (const std::exception& e) {
+         err = e.what();
+         ok = false;
+@@ -352,54 +318,43 @@
+     adapt(w, {{At::OutAfter, out}}, g_.n_embd, out, rows, w.ad_z);
+ }
+ 
+-// The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the
+-// card from the tier's table (and those off it through the doorbell, `ring`), their weighted sum's norm and the projection
+-// back. moe_start up to the experts' launch (the CPU's begin at once), moe_finish from their merge: the block reads its
+-// experts' input before its mixer, so the mixer and the shared expert run while the CPU works.
++// Decoder: route on GPU, peer returns weighted sum, GPU normalizes and expands.
++// Separate MTP proposals (ordinal 28) remain entirely native, including graphs.
+ void Session::moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out) {
+     moe_start(w, mw, x, rows, ring);
+     moe_finish(w, mw, rows, ring, out);
+ }
+ 
+ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+-    const int E = g_.n_embd, k = g_.n_used;
+-    bk::RouterArgs ra;
+-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+-    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
+-        prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
+-        adapt(w, {{At::LatDown, w.lat}}, g_.n_latent, x, rows, w.ad_zr);
+-        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+-    } else {
+-        const int32_t* ids = moe_route(w, mw, x, rows, ring);
++    if (w.prompt || m_.experts()->off_card() || !m_.experts()->all_on_card())
++        throw std::runtime_error("Nano: unsupported staging or MTP placement");
++    const int32_t* ids = moe_route(w, mw, x, rows, ring);
++    if (nano_bridge::is_drafter(m_.mtp(), mw)) {
++        if (mw.layer != g_.n_moe) throw std::runtime_error("Nano: invalid MTP ordinal");
+         decode_own(w, mw, rows, ids);
++    } else {
++        nano_bridge::peer.run(&m_, mw.layer, rows, g_.routed_scale, w.lat, ids, w.rw, w.ex_rows, stream_);
++        bk::pdl_state().plain = 1;   // kernel after copy
+     }
+ }
+ 
+-// `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
+-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
+-    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+-    if (!w.prompt_rows(rows) && ring && m_.experts()->off_card())
+-        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
+-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
+-    else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
+-        m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
+-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
++void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool, float* out, const Mx8*) {
++    const int E = g_.n_embd, LT = g_.n_latent;
++    if (nano_bridge::is_drafter(m_.mtp(), mw))
++        latent_combine(w.ex_rows, w.rw, rows, g_.n_used, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
++    else
++        bk::rms_norm_rows(w.ex_rows, mw.lat_norm, rows, LT, g_.rms_eps, w.latn, stream_);
+     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
+     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
+     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
+ }
+ 
+-// A window's routed experts: the router, the latent projection and what leaves the card (the doorbell), then the card's own
+-// experts from the tier's table. Those off the card are rung through the doorbell (merged by moe_finish); without `ring` (the
+-// drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second card's still come
+-// (its doorbell visit costs no CPU pool).
++// Both branches retain Basalt's sigmoid top-10 and latent projection.
+ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
+     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
+     bk::RouterArgs ra;
+     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+-    TierExperts& ex = *m_.experts();
+-    const bool off = ex.off_card() && ring;
+-    int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
++    int32_t* ids = w.ids;
+     if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
+         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
+         if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
+@@ -413,28 +368,23 @@
+         bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
+     }
+     adapt(w, {{At::LatDown, w.lat}}, LT, x, rows, w.ad_zr);
+-    if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
+-    if (off) ex.ring(mw.layer, rows, w.lat, stream_);
+-    else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
+-        cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
+-        if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, ids, stream_);
+-    }
+     return ids;
+ }
+ 
+ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
+     const int LT = g_.n_latent, k = g_.n_used;
++    if (!nano_bridge::is_drafter(m_.mtp(), mw)) throw std::runtime_error("Nano: local decoder forbidden");
+     TierExperts& ex = *m_.experts();
+     if (rows <= kSoloRows && k == 10 && g_.n_expert == 512 && LT == 768) {
+-        moe_plan_q8(ids, rows, ex.tab(mw.layer), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
++        moe_plan_q8(ids, rows, ex.tab(0), w.lat, w.exq, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+     } else {
+         bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
+-        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
++        bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(0), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
+     }
+     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+     bk::native_expert_gateless(L, g_.clamp);
+     L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
+-    L.down_sectors = m_.tier() && m_.tier()->fmt(mw.layer).down_sectors;
++    L.down_sectors = m_.tier() && m_.tier()->fmt(0).down_sectors;
+     const int pairs = rows * k;
+     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
+                               w.ex_scr, w.ex_rows, stream_);
+@@ -485,7 +435,7 @@
+     const float eps = g_.rms_eps;
+     const int32_t* pos = w.io + w.R;
+     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
+-    const bool fork = !w.prompt_rows(rows);
++    if (!window || w.prompt || only_block >= 0) throw std::runtime_error("Nano: window decoder only");
+     struct Write {
+         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
+     } pend;
+@@ -531,51 +481,12 @@
+             steer(bi);
+             continue;
+         }
+-        // After sparse attention the card's experts can finish before the shared MLP. Collect
+-        // and project the routed rows on their own stream while the mixer writes its update.
+-        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && !m_.experts()->peer();
+-        const auto finish = [&] {
+-            Mx8 warm;
+-            if (bi + 1 < blocks.size()) {
+-                const BlockWeights& next = blocks[bi + 1];
+-                warm = next.b.kind == Kind::Gdp ? next.gdp.in : next.b.kind == Kind::Mlp ? next.up : next.sdsa.qkv;
+-                if (overlap) warm.rows /= 4;   // leave bandwidth for the shared MLP
+-            }
+-            moe_finish(w, b.moe, rows, true, w.routed, &warm);
+-        };
+         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
+-        if (!fork && b.b.kind == Kind::Gdp) {
+-            // Both projections read after the routed branch has used the prompt's own input planes.
+-            // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
+-            attn.out = nullptr;
+-            attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
+-            attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+-        }
+         if (b.moe.layer >= 0) {
+             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
+-            if (fork) {
+-                const bool route_first = !m_.experts()->all_on_card();
+-                // When any expert is off the card, the router, the latent projection and what leaves the card go first,
+-                // on this stream: the mixer's first product fills every SM for a while, and a kernel forked behind it waits
+-                // for that. The route ends with the doorbell when experts are off the card, otherwise with the latent
+-                // projection, a kernel that calls pdl_wait before it reads or writes anything; the product's own pdl_wait
+-                // therefore still covers everything before it. When every expert is on the card there is no hand-off to
+-                // start early, so the whole routed branch runs beside the mixer instead of delaying it.
+-                const int32_t* ids = route_first ? moe_route(w, b.moe, w.xr, rows, true) : nullptr;
+-                cudaEventRecord(fork_ev_, stream_);
+-                cudaStreamWaitEvent(side_, fork_ev_, 0);
+-                std::swap(stream_, side_);
+-                {
+-                    const bk::PdlScope pdl(true, true);
+-                    if (route_first) decode_own(w, b.moe, rows, ids);
+-                    else moe_start(w, b.moe, w.xr, rows, true);
+-                    if (overlap) finish();
+-                }
+-                std::swap(stream_, side_);
+-                cudaEventRecord(join_ev_, side_);
+-            } else {
+-                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
+-            }
++            // Keep the hand-off on the producing stream. No swapped streams
++            // to restore on an error, and no graph can replay an old result.
++            moe(w, b.moe, w.xr, rows, true, w.routed);
+         } else {
+             step(attn, {}, 1);
+         }
+@@ -587,11 +498,6 @@
+             continue;
+         }
+         ffn(b, b.moe.sh_up, b.moe.sh_down);
+-        if (fork) {
+-            cudaStreamWaitEvent(stream_, join_ev_, 0);
+-            if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
+-            else finish();
+-        }
+         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+         steer(bi);
+     }
+--- a/src/models/mistral5/session_prompt.cpp
++++ b/src/models/mistral5/session_prompt.cpp
+@@ -10,143 +10,29 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <limits>
+ #include <stdexcept>
+ 
+ namespace basalt::models::mistral5 {
+ 
+-namespace {
+-constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
+-
+-struct LiveTick {
+-    const model::PrefillCallbacks* callbacks;
+-    int rows;
+-};
+-
+-void CUDART_CB report_live(void* arg) {
+-    const auto& tick = *static_cast<const LiveTick*>(arg);
+-    tick.callbacks->live(tick.rows);
+-}
+-}
+-
+-// Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
+-// its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
+-// next token is known, the conversation at pos0 + rows.
+-bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+-                           const model::PrefillCallbacks& callbacks, int base) {
+-    const int E = g_.n_embd;
+-    const bool tail = rows <= chunk_from();
+-    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+-    if (windows || tail) {
+-        rows = std::min(kRows, rows);
+-        if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+-            err = "cannot copy the picture's rows";
+-            return false;
+-        }
+-        return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
+-    }
+-    // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
+-    // chunk's rows, states and caches go as they would one chunk after the other
+-    const int R = prompt_->chunk_rows();
+-    const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);   // (a window-sized tail uses the window kernels)
+-    rows = std::min(rows, S * R);
+-    Work& w = prompt_->work();
+-    const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
+-    const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
+-    try {
+-        for (int s = 0; s < S; ++s) {
+-            prompt_->use(s);
+-            prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
+-            if (embeds) {
+-                cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
+-                replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
+-            } else {
+-                embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+-            }
+-        }
+-        prompt_->start(stream_);
+-        // The next block starts after every chunk of the previous block. Count it once,
+-        // when the stream gets there, rather than when the host enqueues the work.
+-        const size_t blocks = m_.blocks().size();
+-        std::vector<LiveTick> ticks(callbacks.live ? blocks : 0);
+-        struct Drain {
+-            cudaStream_t stream;
+-            bool queued = false;
+-            ~Drain() { if (queued) cudaStreamSynchronize(stream); }
+-        } drain{stream_};   // the callbacks borrow ticks, including on an error path
+-        const auto progress = [&](size_t bi) {
+-            if (ticks.empty() || !bi || bi % kStopEvery) return;
+-            ticks[bi] = {&callbacks, base + (int) ((int64_t) rows * bi / blocks)};
+-            if (cudaLaunchHostFunc(stream_, report_live, &ticks[bi]) != cudaSuccess)
+-                throw std::runtime_error("cannot enqueue prompt progress");
+-            drain.queued = true;
+-        };
+-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
+-        bool stopped = false;
+-        for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
+-            progress(bi);
+-            // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
+-            // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
+-            // passes does: nothing continues from it.
+-            if (stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0) {
+-                cudaStreamSynchronize(stream_);
+-                if ((*stop_)()) {
+-                    stopped = true;
+-                    break;
+-                }
+-            }
+-            for (int s = 0; s < S; ++s) {
+-                prompt_->use(s);
+-                prompt_->hold(s + 1 < S);
+-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s));
+-            }
+-        }
+-        prompt_->hold(false);
+-        if (stopped) {
+-            cudaStreamSynchronize(stream_);
+-            prompt_->use(0);
+-            rows = 0;
+-            return true;
+-        }
+-        for (int s = 0; s < S; ++s) {
+-            prompt_->use(s);
+-            const int n = n_of(s);
+-            const int64_t p0 = at(s);
+-            const int32_t* tk = tokens ? tokens + (size_t) s * R : nullptr;
+-            if (S > 1) {
+-                const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
+-                stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
+-            }
+-            if (!m_.mtp()) continue;
+-            std::vector<int32_t> next((size_t) n);
+-            for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
+-            if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
+-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+-                if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
+-            }
+-            if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
+-            cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+-            mtp_next_ = p0 + n - 1;
+-        }
+-        prompt_->use(0);
+-    } catch (const std::exception& e) {
+-        prompt_->hold(false);
+-        err = e.what();
++// The stock window path including settle()/MTP history, also for long prompts.
++bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows,
++                           std::string& err, const model::PrefillCallbacks&, int) {
++    windows = true;
++    rows = std::min(kRows, rows);
++    if (embeds || !tokens || rows < 1) {
++        err = "Nano: text prompt windows only";
+         return false;
+     }
+-    win_pos_ = pos0 + rows;
+-    win_rows_ = 0;
+-    return check(err);
++    return forward(tokens, rows, pos0, 0, nullptr, err);
+ }
+ 
+ // The prompt path's room back to the tier, before windows decode.
+ bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
+ 
+-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
+-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+-int Session::chunk_from() const {
+-    constexpr int kCopiedFrom = 320;
+-    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
+-}
++// N1: every prompt is split into direct kRows windows. Never enter the
++// prompt staging path: its tables are indexed by decoder ordinal.
++int Session::chunk_from() const { return std::numeric_limits<int>::max(); }
+ 
+ // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
+ // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left

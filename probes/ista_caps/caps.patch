@@ -1,0 +1,118 @@
+--- stock.inc
++++ capped.inc
+@@ -1,5 +1,8 @@
+-bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
+-    cover_ = homes_.ram;
++bool ExpertTier::load_capped(core::LoadPlan& plan, std::string& err) {
++    if (!caps.matches(homes_, s_.layers) || !base_cap_.empty() || lead_on_) return false;
++    fixed_tt.assign((size_t) n_layers_ * n_expert_, false);
++    fallback.assign((size_t) n_layers_, -1);
++    cover_ = 0;
+     ram_.assign((size_t) n_layers_, nullptr);
+     ram_idx_.assign((size_t) n_layers_ * n_expert_, -1);
+     spare_.assign((size_t) n_layers_, -1);
+@@ -7,12 +10,20 @@
+     if (homes_.main > 0 || homes_.peer > 0) device_home.assign((size_t) n_layers_ * n_expert_, -1);
+     int most = cover_;
+     for (int l = 0; l < n_layers_; ++l) {
++        if (has_per_expert(l)) return false;
++        std::vector<bool> seen(n_expert_);
+         std::vector<int> held;
+         int n_main = 0;
+         double stripe_share = 0.0;
+         for (int r = 0; r < n_expert_; ++r) {
+             const int e = ranked(l, r);
++            if (e < 0 || e >= n_expert_ || seen[e]) return false;
++            seen[e] = true;
+             const size_t idx = (size_t) l * n_expert_ + e;
++            if (caps.tt(l, r)) {
++                fixed_tt[idx] = true;
++                continue;
++            }
+             switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r, stripe_share)) {
+                 case core::policy::Place::Main: {
+                     int32_t slot = -1;
+@@ -29,59 +40,34 @@
+                 case core::policy::Place::File: break;
+             }
+         }
++        if (held.size() != (size_t) caps.cap(l) || n_main != homes_.main) return false;
+         std::sort(held.begin(), held.end());
+         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
+         most = std::max(most, (int) held.size());
+     }
+     cover_ = most;
+-    if (cover_ <= 0 && device_home.empty()) return true;
+-    ram_compact_.assign((size_t) n_layers_, 0);
+-    ram_compact_span_.assign((size_t) n_layers_, 0);
+-    ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
+-    if (cover_ > 0) {
+-        for (int l = 0; l < n_layers_; ++l) {
+-            // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill, or the RAM tier also holds the
+-            // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
+-            // contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
+-            // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
+-            if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
+-                ram_compact_[(size_t) l] = 1;
+-                spare_[(size_t) l] = -1;
+-                uint64_t off = 0;
+-                for (int e = 0; e < n_expert_; ++e) {
+-                    const size_t idx = (size_t) l * n_expert_ + (size_t) e;
+-                    if (ram_idx_[idx] >= 0) {
+-                        ram_compact_off_[idx] = off;
+-                        off += blob_bytes_at(l, e);
+-                    }
+-                }
+-                ram_compact_span_[(size_t) l] = off;
+-            } else {
+-                spare_[(size_t) l] = cover_;   // one more RAM place per layer takes the experts on the move
+-            }
+-        }
++    for (int l = 0; l < n_layers_; ++l) {
++        if (caps.fixed(l)) fallback[l] = caps.cap(l);
++        else spare_[l] = caps.cap(l);
+     }
+     // the layout: one span per layer, each with its swap spare (or exact compact bytes when ram_compact_[l])
+     ram_allocations_.resize((size_t) n_layers_);
+     uint64_t ram_total = 0;
+     for (int l = 0; l < n_layers_; ++l) {
+-        if (cover_ <= 0) continue;
+-        const uint64_t span = ram_compact_[(size_t) l]
+-                                  ? ram_compact_span_[(size_t) l]
+-                                  : s_.layers[(size_t) l].blob_bytes * (uint64_t) (cover_ + 1);
++        const uint64_t span = caps.span(l);
+         ram_total += core::ram_padded(span);
+     }
++    if (ram_total != caps.total()) return false;
+     padded_total = ram_total;
+     const bool huge = false, all_devices = false;
+     const std::vector<int>* scope = nullptr;
+     for (int l = 0; l < n_layers_; ++l) {
+-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+-        if (cover_ <= 0) continue;
+-        const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
++        const uint64_t span = caps.span(l);
+         if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices, scope)) {
+             err = s_.name + ": cannot allocate the RAM expert tier";
+             return false;
+         }
++        if (ram_allocations_[l].capacity() != core::ram_padded(span)) return false;
+         ram_[(size_t) l] = ram_allocations_[(size_t) l].data();
+     }
+     if (metadata_only) return true;
+@@ -114,12 +100,9 @@
+     }
+     return true;
+ }
+-uint64_t ExpertTier::ram_bytes() const {
+-    if (ram_.empty() || cover_ <= 0) return 0;
++uint64_t ExpertTier::capped_bytes() const {
++    if (ram_.empty()) return 0;
+     uint64_t n = 0;
+-    for (int l = 0; l < n_layers_; ++l)
+-        n += (!ram_compact_.empty() && ram_compact_[(size_t) l])
+-                 ? ram_compact_span_[(size_t) l]
+-                 : (uint64_t) (cover_ + 1) * s_.layers[(size_t) l].blob_bytes;
++    for (int l = 0; l < n_layers_; ++l) n += caps.span(l);
+     return n;
+ }

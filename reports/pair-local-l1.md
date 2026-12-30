@@ -1,0 +1,5 @@
+# No-exchange activation-stall witness
+
+**Proposal, not verified lifetime or measured stall.** Modify [T104 reader](../probes/expert_bfp8/kernels/reader_impl.hpp) and [factory](../probes/expert_bfp8/factory.hpp): preload each owner's private L1 X, fence, then copy local pages into CB0 instead of DRAM reads; retain CB1, compute, batching and publication. No peer communication. Compare repeated-DRAM and resident-X versions separately for stock eight-page and [whole-K](pair-stripe.md) CB0. Time preload separately and include it in all-in service.
+
+Per owner X is 81,920 B; stock CBs 13,312 B, whole-K CBs 91,136 B: resident totals **95,232 / 173,056 B**, excluding alignment, firmware and other allocations. Verify placement, capacity and non-overlap; stop if unsupported. H is 36,864 B: preload fresh after each expert's bridge. Prove allocation persistence across setup/service programs, core mapping, fences and input generation; poison and validate every wave. Matched differences include local-copy and scheduling costs, not a pure stall bound. [T105](expert-bfp8-device.md) timings do not predict pairs. No device authorization follows.

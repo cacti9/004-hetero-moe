@@ -1,0 +1,77 @@
+--- a/src/bh_gsq_device.h
++++ b/src/bh_gsq_device.h
+@@ -66,7 +66,7 @@
+ // Safe: never opens /dev/tenstorrent/* unless explicitly constructed.
+ class BlackholeDevice {
+ public:
+-    explicit BlackholeDevice(uint32_t device_id);
++    explicit BlackholeDevice(uint32_t device_id, bool dma_enabled=true);
+     ~BlackholeDevice();
+ 
+     BlackholeDevice(const BlackholeDevice &) = delete;
+--- a/src/bh_gsq_device.cpp
++++ b/src/bh_gsq_device.cpp
+@@ -135,7 +135,7 @@
+     }
+ };
+ 
+-BlackholeDevice::BlackholeDevice(uint32_t device_id) : id_(device_id), impl_(std::make_unique<Impl>()) {
++BlackholeDevice::BlackholeDevice(uint32_t device_id, bool dma_enabled) : id_(device_id), impl_(std::make_unique<Impl>()) {
+     const std::string path = "/dev/tenstorrent/" + std::to_string(device_id);
+     impl_->fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_EXCL | O_NONBLOCK | O_NOFOLLOW);
+     if (impl_->fd < 0) {
+@@ -225,13 +225,18 @@
+     }
+     std::fprintf(stderr, "GRID id=%u usable=%u selected=%zu harvested=%#x rows_off=%#x\n",id_,usable,coords_.size(),harvested,rows_off);
+     if (coords_.size()!=120) throw std::runtime_error("cannot supply 120 workers");
++    if (!dma_enabled) {
++        std::fprintf(stderr, "BAR id=%u mode=MMIO no_dma_allocation\n",id_);
++        return;
++    }
+     // Allocate 1 MiB physically contiguous pinned host DMA buffer for zero-MMIO fast inference I/O
+     tenstorrent_allocate_dma_buf dma{};
+     dma.in.requested_size = BH_DMA_TOTAL_BYTES;
+     dma.in.buf_index = 0;
+     dma.in.flags = TENSTORRENT_ALLOCATE_DMA_BUF_NOC_DMA;
+     if (::ioctl(impl_->fd, TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF, &dma) == 0) {
+-        if (dma.out.size != BH_DMA_TOTAL_BYTES || dma.out.noc_address < (4ull<<58) || (dma.out.noc_address & 4095))
++        if (std::getenv("BH_DIAG")) std::fprintf(stderr,"MAP id=%u iova=%#llx noc=%#llx size=%u\n",id_,(unsigned long long)dma.out.physical_address,(unsigned long long)dma.out.noc_address,dma.out.size);
++        if (dma.out.size != BH_DMA_TOTAL_BYTES || dma.out.noc_address != (5ull<<58)-BH_DMA_TOTAL_BYTES || (dma.out.physical_address & 4095))
+             throw std::runtime_error("bad KMD NoC mapping");
+         void *p = ::mmap(nullptr, dma.out.size, PROT_READ | PROT_WRITE, MAP_SHARED, impl_->fd,
+                          off_t(dma.out.mapping_offset));
+@@ -421,6 +426,9 @@
+     impl_->write_l1_u32(0, BH_HOST_DMA_LO_ADDR, uint32_t(impl_->dma_noc_addr));
+     impl_->write_l1_u32(0, BH_HOST_DMA_HI_ADDR, uint32_t(impl_->dma_noc_addr >> 32));
+     impl_->write_l1_u32(0, BH_HOST_OUT_BYTES_ADDR, 0u);
++    if (impl_->read_l1_u32(0,BH_HOST_DMA_LO_ADDR)!=uint32_t(impl_->dma_noc_addr) ||
++        impl_->read_l1_u32(0,BH_HOST_DMA_HI_ADDR)!=uint32_t(impl_->dma_noc_addr>>32))
++        throw std::runtime_error("DMA mode readback");
+     impl_->write_l1_u32(0, BH_PF_HOST_ACK_ADDR, 0u);
+     if (impl_->dma_buf) {
+         std::memset(impl_->dma_buf + BH_DMA_DONE_OFFSET, 0, 64u);
+@@ -2182,6 +2190,10 @@
+             }
+ 
+             const uint32_t seq = ++fast_seq;
++            if(cmd_bytes>BH_MOE_CMD_BYTES || in_bytes>BH_INPUT_BYTES || out_bytes>BH_DMA_DONE_OFFSET-BH_DMA_OUT_OFFSET || BH_DMA_CMD_OFFSET+cmd_bytes>BH_DMA_TOTAL_BYTES)
++                throw std::runtime_error("MoE transfer exceeds buffer");
++            const bool diag=seq==1 && std::getenv("BH_DIAG");
++            if(diag) std::fprintf(stderr,"MOE id=%u dma=%d seq=%u cmd_bytes=%u in_bytes=%u out_bytes=%u\n",chip_id,int(use_dma),seq,cmd_bytes,in_bytes,out_bytes);
+             if (use_dma) {
+                 std::memcpy(dma_buf + BH_DMA_CMD_OFFSET, &hdr, sizeof(hdr));
+                 std::memcpy(dma_buf + BH_DMA_CMD_OFFSET + sizeof(hdr), src_ptr + e0,
+@@ -2218,6 +2230,13 @@
+                     }
+                 }
+                 std::atomic_thread_fence(std::memory_order_acquire);
++                if(diag) {
++                    std::vector<uint8_t> check(in_bytes);
++                    dev.read_tile_l1(0,BH_INPUT_ADDR,check.data(),in_bytes);
++                    auto at=std::mismatch(check.begin(),check.end(),dma_buf+BH_DMA_IN_OFFSET).first-check.begin();
++                    std::fprintf(stderr,"MOE id=%u input_matched_prefix=%zu/%u\n",chip_id,size_t(at),in_bytes);
++                    if(size_t(at)!=in_bytes) throw std::runtime_error("device input readback mismatch");
++                }
+                 if (is_last_chunk) {
+                     if (out_bf16 || !accum_add) {
+                         std::memcpy(dst_win_bytes, dma_buf + BH_DMA_OUT_OFFSET, out_bytes);

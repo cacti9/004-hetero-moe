@@ -1,0 +1,84 @@
+{
+  "scope": "CUDA diagnostic only; NVIDIA assertions unresolved; not echo clearance",
+  "boot": "da683e8679ba4b3e804277ab483460b4",
+  "kernel": [
+    7126,
+    "6b51166694c8c7edee5d6e7fbfed97a67ae480ed1f26fa30b3b029cd072b558d"
+  ],
+  "index": [
+    32184,
+    "0215a9325467ab7173a8a307e3cd314d03aace3a2156a77abe2cfc3dd5c7c0b8"
+  ],
+  "historical_unresolved": [
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6f9fec;b=da683e8679ba4b3e804277ab483460b4;m=5fdaa83f1;t=6635759d7af81;x=7b19a43bb0e8865c",
+      "seq": 7315436,
+      "monotonic_us": 25730647025,
+      "realtime_us": 1798076680875905,
+      "message": "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6f9fed;b=da683e8679ba4b3e804277ab483460b4;m=5fdaa8450;t=6635759d7afe1;x=7aab0e1400b91b1f",
+      "seq": 7315437,
+      "monotonic_us": 25730647120,
+      "realtime_us": 1798076680876001,
+      "message": "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6f9fee;b=da683e8679ba4b3e804277ab483460b4;m=5fdaa8458;t=6635759d7afe8;x=a68c787226fb8b11",
+      "seq": 7315438,
+      "monotonic_us": 25730647128,
+      "realtime_us": 1798076680876008,
+      "message": "NVRM: GPU0 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6f9fef;b=da683e8679ba4b3e804277ab483460b4;m=5fdaa845d;t=6635759d7afee;x=fc0d0c270e2a7c22",
+      "seq": 7315439,
+      "monotonic_us": 25730647133,
+      "realtime_us": 1798076680876014,
+      "message": "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6f9ff0;b=da683e8679ba4b3e804277ab483460b4;m=5fdaa8465;t=6635759d7aff5;x=c0ec8780bab0eebb",
+      "seq": 7315440,
+      "monotonic_us": 25730647141,
+      "realtime_us": 1798076680876021,
+      "message": "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6fd23f;b=da683e8679ba4b3e804277ab483460b4;m=11b592ba15;t=6636ba9380692;x=c3e9b5df0112d65c",
+      "seq": 7328319,
+      "monotonic_us": 76060736021,
+      "realtime_us": 1798163911935634,
+      "message": "NVRM: --- last print repeated 11 times ---"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6fd240;b=da683e8679ba4b3e804277ab483460b4;m=11b592ba59;t=6636ba93806d7;x=a33e1916edb3c76e",
+      "seq": 7328320,
+      "monotonic_us": 76060736089,
+      "realtime_us": 1798163911935703,
+      "message": "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6fd241;b=da683e8679ba4b3e804277ab483460b4;m=11b592ba7b;t=6636ba93806f8;x=fce7b23c68ad3f19",
+      "seq": 7328321,
+      "monotonic_us": 76060736123,
+      "realtime_us": 1798163911935736,
+      "message": "NVRM: GPU0 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6fd242;b=da683e8679ba4b3e804277ab483460b4;m=11b592ba82;t=6636ba9380700;x=1dd74cdddf12987b",
+      "seq": 7328322,
+      "monotonic_us": 76060736130,
+      "realtime_us": 1798163911935744,
+      "message": "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    },
+    {
+      "cursor": "s=04757954759243b3bdcb71d122f3d5dd;i=6fd243;b=da683e8679ba4b3e804277ab483460b4;m=11b592ba87;t=6636ba9380704;x=c52463f6b86e675c",
+      "seq": 7328323,
+      "monotonic_us": 76060736135,
+      "realtime_us": 1798163911935748,
+      "message": "NVRM: GPU1 nvAssertFailedNoLog: Assertion failed: !pGpu->getProperty(pGpu, PDB_PROP_GPU_IN_PM_CODEPATH) @ mem_mapper.c:49"
+    }
+  ]
+}

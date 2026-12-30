@@ -1,0 +1,98 @@
+--- a/include/basalt/core/ista_trace.hpp
++++ b/include/basalt/core/ista_trace.hpp
+@@ -55,7 +55,7 @@
+     struct stat st{};
+     int fd = -1;
+     if (fstat(d, &st) == 0 && st.st_uid == geteuid() && (st.st_mode & 0777) == 0700)
+-        fd = openat(d, "ista-v2.bin", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++        fd = openat(d, "ista-shadow.bin", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+     close(d);
+     if (fd < 0) return;
+     auto* data = new (std::nothrow) Record[capacity]{}; // private, pre-zeroed, no layer-time allocation
+--- a/src/program/serve/runtime.cpp
++++ b/src/program/serve/runtime.cpp
+@@ -1,5 +1,5 @@
+ // src/program/serve/runtime.cpp - lifecycle of the persistent engine.
+-#include "basalt/core/ista_trace.hpp"
++#include "basalt/core/ista_shadow.hpp"
+ #include "state.hpp"
+ #include "prompt_parts.hpp"
+ 
+@@ -674,9 +674,9 @@
+     if (const int code = init_protocol()) { trace_error_dump(); return code; }
+     if (const int code = announce()) { trace_error_dump(); return code; }
+     if (const int code = init_after_input()) { trace_error_dump(); return code; }
+-    ista_trace::start();
++    ista_shadow::start(bs.size());
+     const int code = run_requests();
+-    if (code == 0) ista_trace::stop();
++    if (code == 0) ista_shadow::stop();
+     if (code != 0) trace_error_dump();   // the ERR path that ends the engine; a clean exit (0) dumps nothing
+     return code;
+ }
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -1,6 +1,6 @@
+ // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
+ // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
+-#include "basalt/core/ista_trace.hpp"
++#include "basalt/core/ista_shadow.hpp"
+ #include "basalt/core/expert_tier.hpp"
+ 
+ #include "basalt/kernels/cpu/exl3_cpu.hpp"
+@@ -476,6 +476,13 @@
+     const size_t base = (size_t) layer * n_expert_;
+     read_layer_ = layer;
+     blobs_.clear();
++    if (ista_trace::current) {
++        const bool supported = n_layers_ == 40 && n_expert_ == 384 && s_.top_k == 6 && s_.n_embd == 5120 &&
++            s_.n_ff == 2304 && peers_.empty() && !route_lossy() && !has_per_expert(layer) &&
++            !direct_vram_ssd_ && reads_.is_open() && !s_.diag_tier_frozen && s_.admit_uses == 0;
++        ista_shadow::before(supported, layer, ids, k, res_.data()+base, ram_idx_.data()+base,
++            vacant_ram_.empty() ? 0 : vacant_ram_[(size_t) layer].size(), el.blob_bytes);
++    }
+     for (int i = 0; i < k; ++i) {
+         reading[i] = false;
+         const int e = ids[i];
+@@ -491,10 +498,12 @@
+         int32_t slot;
+         if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
+             slot = vacant_ram_[(size_t) layer].back();
++            if (auto* x = ista_shadow::row()) ++x->vacancies;
+             vacant_ram_[(size_t) layer].pop_back();
+         } else {
+             const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
++            if (ista_trace::current) ista_shadow::evict(v);
+             slot = ram_idx_[base + v];
+             ram_idx_[base + v] = -1;
+         }
+@@ -506,6 +515,8 @@
+                           ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]});
+         reading[i] = true;
+     }
++    if (ista_trace::current)
++        ista_shadow::after(ids, res_.data()+base, ram_idx_.data()+base, reading, read_index_, read_experts_, blobs_);
+     if (blobs_.empty()) return true;
+     read_ += (int64_t) blobs_.size();
+     reads_.start(blobs_);
+@@ -966,7 +977,9 @@
+     for (int i = 0; i < lk.k; ++i) {
+         if (lk.dev[i] || lk.fetched[i] || lk.dropped[i] || !pinned(layer, lk.experts[i]) || !cuda_pinned(layer)) continue;   // pinned sources only
+         // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
++        if (ista_trace::current) ista_shadow::promotion(i, &ista_shadow::Extra::uses);
+         if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) continue;
++        if (ista_trace::current) ista_shadow::promotion(i, &ista_shadow::Extra::threshold);
+         if (move_to_peer(layer, lk.experts[i], lk.host[i])) continue;
+         if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
+             uint64_t best = 0;
+@@ -977,7 +990,8 @@
+             const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
+             if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) continue;
+         }
+-        claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
++        const int32_t claimed_slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
++        if (ista_trace::current && claimed_slot >= 0) ista_shadow::promotion(i, &ista_shadow::Extra::claimed);
+     }
+ }
+ 

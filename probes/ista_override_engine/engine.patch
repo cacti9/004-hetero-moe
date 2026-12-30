@@ -1,0 +1,340 @@
+--- a/src/models/deepseek41/session.cpp
++++ b/src/models/deepseek41/session.cpp
+@@ -1,6 +1,9 @@
+ // src/models/deepseek41/session.cpp - Session construction, card setup, the drafter, the split hand-offs and the carried feature slots.
+ #include "basalt/core/card_link.hpp"
+ #include "models/deepseek41/session_internal.hpp"
++#ifdef BASALT_T158
++#include "provider.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -64,6 +67,29 @@
+ }
+ 
+ bool Session::init(std::string& err) {
++#ifdef BASALT_T158
++    const auto& pack = m_.pack();
++    if (!m_.single_gpu() || m_.sessions() != 1 || m_.batch_rows() != t158::TMax || m_.adapters() ||
++        !m_.diag_dump().empty() || m_.tiers().route.tail_skip || m_.tiers().route.prior != 0 ||
++        g_.n_layers != t158::Layers || g_.n_embd != t158::D || g_.n_ff_exp != 2304 || g_.n_used != t158::K ||
++        g_.n_expert != t158::Experts || g_.n_shared != 1 || pack.experts.size() != t158::Layers ||
++        g_.clamp_exp.size() != t158::Layers) {
++        err = "T158: requires solo unadapted ISTA geometry";
++        return false;
++    }
++    for (const auto& e : pack.experts) if (e.has_per_expert()) {
++        err = "T158: v8 unsupported";
++        return false;
++    }
++    constexpr auto arm = static_cast<t158::Arm>(BASALT_T158);
++    const auto binding = t158::verified_binding(pack, arm);
++    if (!t158::boundary.open(arm, binding, err)) return false;
++    for (const auto& key : binding.expected.keys) {
++        const auto& e = pack.experts[key.layer];
++        if (e.gu_type != 19 || e.d_type != 19 || e.blob_bytes != 6912000 || g_.clamp_exp[key.layer] != 10.f)
++            return t158::boundary.reject(err);
++    }
++#endif
+     nc_ = m_.cards() > 1 ? 2 : 1;
+     split_ = nc_ > 1;
+     xcut_ = m_.split_at();
+--- a/src/models/deepseek41/session_step.cpp
++++ b/src/models/deepseek41/session_step.cpp
+@@ -1,5 +1,8 @@
+ // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
+ #include "models/deepseek41/session_internal.hpp"
++#ifdef BASALT_T158
++#include "t158.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -234,7 +237,13 @@
+ 
+ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
+     err_.clear();
++#ifdef BASALT_T158
++    if (!t158::boundary.begin(T, err)) return false;
++#endif
+     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
++#ifdef BASALT_T158
++    ok = t158::boundary.finish(ok, err_);
++#endif
+     if (ok && drafter_) {
+         feat_pos0_ = pos;
+         feat_n_ = T;
+--- a/src/models/deepseek41/session_prompt.cpp
++++ b/src/models/deepseek41/session_prompt.cpp
+@@ -1,9 +1,18 @@
+ // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
+ #include "models/deepseek41/session_internal.hpp"
++#ifdef BASALT_T158
++#include "t158.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
++#ifdef BASALT_T158
++    if (!t158::boundary.ready() || prefill_ || !r.tokens || r.n_tokens <= 0 || r.pos < 0 ||
++        r.pos > INT64_MAX - r.n_tokens || r.images || r.n_images || r.yield || r.chunk_rows ||
++        r.beside || r.between || r.others)
++        return {model::Status::Error, "T158: requires ordinary solo text prompt"};
++#endif
+     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+     sync_rewind(r.pos);
+     settle_tier();
+@@ -16,6 +25,18 @@
+         reopen_plan_ = 0;
+     }
+     in_prompt_ = r.more;
++#ifdef BASALT_T158
++    // No bulk MMQ/ahead fork. Process even rows that could have been skipped.
++    {
++        std::string e;
++        if (!ensure_positions(r.pos + r.n_tokens, e) ||
++            !step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, e)) {
++            in_prompt_ = false;
++            return {model::Status::Error, e};
++        }
++        return {};
++    }
++#endif
+     if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
+         std::string err;
+         const int batched = r.n_tokens;
+@@ -219,6 +240,9 @@
+ 
+ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                           const model::PrefillCallbacks& callbacks) {
++#ifdef BASALT_T158
++    return {model::Status::Error, "T158: embeddings disabled"};
++#endif
+     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+     sync_rewind(pos);
+     settle_tier();
+--- a/src/models/deepseek41/session_decode.cpp
++++ b/src/models/deepseek41/session_decode.cpp
+@@ -1,5 +1,8 @@
+ // src/models/deepseek41/session_decode.cpp - Session drafting and decode windows, row resampling, logprobs, device bias and mask, and the draw prepare.
+ #include "models/deepseek41/session_internal.hpp"
++#ifdef BASALT_T158
++#include "t158.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -125,6 +128,11 @@
+ }
+ 
+ model::Result Session::decode_window(const model::DecodeRequest& r) {
++#ifdef BASALT_T158
++    if (!t158::boundary.ready() || !r.tokens || r.n_tokens < 1 || r.pos < 0 || r.pos > INT64_MAX - r.n_tokens ||
++        (r.row_tokens && r.n_tokens > t158::TMax))
++        return {model::Status::Error, "T158: invalid target window"};
++#endif
+     LossyWindow lossy(*this);
+     in_prompt_ = false;
+     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
+--- a/src/models/deepseek41/session_batch.cpp
++++ b/src/models/deepseek41/session_batch.cpp
+@@ -5,6 +5,9 @@
+ 
+ // a decode window with tensor dumps runs in turn
+ bool Session::batch_ready() const {
++#ifdef BASALT_T158
++    return false;
++#endif
+     std::string e;
+     if (!dump_dir_.empty()) return false;
+     for (int c = 0; c < nc_; ++c) {
+@@ -17,6 +20,9 @@
+ // What step() does before the layers, on this session's stream: the draw, the drafter's rows of the last window, the
+ // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
+ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
++#ifdef BASALT_T158
++    err = "T158: batch disabled"; return false;
++#endif
+     const int T = r.n_tokens;
+     if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
+         err = "a batch window of " + std::to_string(T) + " rows without row picks";
+--- a/src/models/deepseek41/session_state.cpp
++++ b/src/models/deepseek41/session_state.cpp
+@@ -4,6 +4,9 @@
+ namespace basalt::models::deepseek41 {
+ 
+ model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
++#ifdef BASALT_T158
++    return {model::Status::Error, "T158: external session state disabled"};
++#endif
+     if (!ops_) return {model::Status::NotImplemented, "no state yet"};
+     if (save) {
+         if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
+@@ -20,6 +23,9 @@
+ }
+ 
+ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
++#ifdef BASALT_T158
++    return {model::Status::Error, "T158: external session state disabled"};
++#endif
+     if (!ops_) return {model::Status::Error, "no state yet"};
+     if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
+@@ -119,6 +125,9 @@
+ }
+ 
+ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
++#ifdef BASALT_T158
++    return {model::Status::Error, "T158: external session state disabled"};
++#endif
+     if (!ops_) return {model::Status::Error, "no state yet"};
+     std::string e;
+     std::vector<core::ConversationKv> part;
+@@ -132,6 +141,9 @@
+ 
+ // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
+ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
++#ifdef BASALT_T158
++    return {model::Status::Error, "T158: external session state disabled"};
++#endif
+     if (!ops_) return {model::Status::Error, "no state yet"};
+     std::string e;
+     if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+@@ -149,6 +161,9 @@
+ }
+ 
+ bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
++#ifdef BASALT_T158
++    return false;
++#endif
+     const auto* src = dynamic_cast<const Session*>(&from);
+     if (!src || src == this || &src->m_ != &m_ || !copies_cells() || !ops_ || !src->ops_ ||
+         positions <= 0 || positions > src->kv_valid_)
+@@ -159,6 +174,9 @@
+ }
+ 
+ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
++#ifdef BASALT_T158
++    return {model::Status::Error, "T158: external session state disabled"};
++#endif
+     if (!can_copy_cells_from(from, positions))
+         return {model::Status::Error, "deepseek41: invalid source for slot checkpoint"};
+     const auto& src = static_cast<const Session&>(from);
+@@ -184,6 +202,9 @@
+ }
+ 
+ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
++#ifdef BASALT_T158
++    return {model::Status::Error, "T158: external session state disabled"};
++#endif
+     if (prefill_) prefill_->cancel_ahead();
+     hist_.assign(tokens, tokens + n);
+     return {};
+--- a/src/models/deepseek41/ops_kernels_attn.cpp
++++ b/src/models/deepseek41/ops_kernels_attn.cpp
+@@ -1,5 +1,8 @@
+ // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
+ #include "models/deepseek41/ops_kernels_internal.hpp"
++#ifdef BASALT_T158
++#include "t158.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -242,6 +245,9 @@
+     const int rows = m_.batch_rows();
+     const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
+     constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
++#ifdef BASALT_T158
++    if (rows != t158::TMax || g_.n_used != t158::K || g_.n_embd != t158::D) return t158::boundary.reject(err);
++#endif
+     if (!sc_->experts) {   // the card's expert staging, once for every session
+         CardScratch& c = *sc_;
+         const Staging st = staging();
+@@ -287,7 +293,11 @@
+     d_peer_join_ = sc_->d_peer_join;
+     DsModel::SharedTier& shared = m_.shared_tier(card_);
+     if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
++#ifdef BASALT_T158
++        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, 2 * t158::Floats * sizeof(float), kMapped) != cudaSuccess)) {
++#else
+         (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
++#endif
+         (void) cudaGetLastError();
+         err = "deepseek41: cannot allocate the pinned expert staging";
+         return false;
+--- a/src/models/deepseek41/ops_kernels_routed.cpp
++++ b/src/models/deepseek41/ops_kernels_routed.cpp
+@@ -1,5 +1,8 @@
+ // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
+ #include "models/deepseek41/ops_kernels_internal.hpp"
++#ifdef BASALT_T158
++#include "t158.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -40,6 +43,13 @@
+         armed.peer = peer;
+     }
+     await_ids(st, T * K);
++#ifdef BASALT_T158
++    // No outstanding reader of the bank; no current-layer wait word armed yet.
++    t158::Mask refs;
++    if (peer || tl != il || tier_->route_lossy() || cudaStreamSynchronize(st) != cudaSuccess)
++        return t158::boundary.reject(err);
++    if (!t158::boundary.run(il, T, K, h_ids_, h_x_, h_rows_ + t158::Floats, refs, err)) return false;
++#endif
+     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
+     int32_t uniq[core::ExpertTier::kMaxK];
+     int nu = 0;
+@@ -298,9 +308,16 @@
+         rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
+                       ? ex_rows_ + (size_t) r * n
+                       : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
++#ifdef BASALT_T158
++    for (int i = 0; i < T * K; ++i) rp.p[i] = refs.pick(i, d_rows_ + t158::Floats, rp.p[i]);
++#endif
+     if (p2p_join) {
+         kernels::wait_word(d_peer_join_, peer_seq, stream);
++#ifdef BASALT_T158
++    } else if (cpu || reading || on_peer || refs.bits) {
++#else
+     } else if (cpu || reading || on_peer) {
++#endif
+         jw.word = h_join_;
+         jw.value = ++sc_->join_seq;
+         jw.armed = true;
+@@ -399,6 +416,13 @@
+     }
+     if (shared_out) await_ids(st, K);
+     else core::window_sync::host_sync(st);
++#ifdef BASALT_T158
++    // No outstanding reader of the bank; no current-layer wait word armed yet.
++    t158::Mask refs;
++    if (peer || tl != il || tier_->route_lossy() || cudaStreamSynchronize(st) != cudaSuccess)
++        return t158::boundary.reject(err);
++    if (!t158::boundary.run(il, 1, K, h_ids_, h_x_, h_rows_ + t158::Floats, refs, err)) return false;
++#endif
+     core::ExpertTier::Lookup lk;
+     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+     const int n_fetched = tier_->fetch(tl, lk);
+@@ -610,9 +634,16 @@
+         rp.p[k] = (lk.dev[k] || (p2p_direct && lk.peer[k]))
+                       ? ex_rows_ + (size_t) k * g_.n_embd
+                       : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
++#ifdef BASALT_T158
++    for (int i = 0; i < K; ++i) rp.p[i] = refs.pick(i, d_rows_ + t158::Floats, rp.p[i]);
++#endif
+     if (p2p_join) {
+         kernels::wait_word(d_peer_join_, peer_seq, stream);
++#ifdef BASALT_T158
++    } else if (cpu || reading || on_peer || refs.bits) {
++#else
+     } else if (cpu || reading || on_peer) {
++#endif
+         jw.word = h_join_;
+         jw.value = ++sc_->join_seq;
+         jw.armed = true;

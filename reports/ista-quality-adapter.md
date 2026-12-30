@@ -1,0 +1,24 @@
+# T131 / B17 — offline T003 SSE bridge to T124
+
+**Synthetic only.** [Adapter](../probes/ista_quality_adapter/adapter.py), [fixture](../probes/ista_quality_adapter/mock.py), [tests](../probes/ista_quality_adapter/test_adapter.py). No client, socket, server, captured stream, model or hardware test. [T124](ista-quality.md) unchanged; no evidence about model repeatability.
+
+```sh
+mkdir -p .scratch/T131
+taskset -c 0 python3 -B probes/ista_quality_adapter/test_adapter.py -v
+taskset -c 0 python3 -B probes/ista_quality_adapter/mock.py > .scratch/T131/score.json
+```
+
+Seven tests passed on one CPU. All 192 normalized observations matched the original T124 mock rows; aggregate JSON matched `.scratch/T124/score.json` byte for byte. Negative cases include corrupted/partial/extra frames, missing `[DONE]`, invalid usage, model drift, refusals, hidden reasoning, length stops, ignored controls, mismatched client IDs and response replay. Only aggregate scores written.
+
+## Adapter contract and limits
+
+`evaluate(iterable_of_Observation)` verifies the full ordered T124 schedule. Each envelope holds the recorded plan, outgoing client ID and JSON body, HTTP status/media type, independent control evidence and **decoded HTTP entity bytes** in arbitrary fragments. This is not an HTTP parser. The fixture creates evidence for testing only. Require independent response IDs, not equality to the client ID: [T043](../probes/basalt_client/bench.py#L199) sends `X-Client-Request-Id`, whereas [T003 chat](../.scratch/T003/basalt/serve/handler_chat.py#L51) creates `chatcmpl-` plus 24 hex digits. The evidence binds both to one observation. Never infer those bindings from matching text.
+
+Following [T043 SSE and accounting](../probes/basalt_client/bench.py#L70), restrict to [T003 framing](../.scratch/T003/basalt/serve/handler_chat.py#L69) and [OpenAI chunks](../.scratch/T003/basalt/serve/api/openai.py#L77): single UTF-8 data lines with blank terminators, exact keep-alive comment, initial assistant role, empty heartbeat or content-only deltas, empty stop delta with null usage and [timings](../.scratch/T003/basalt/serve/service_core.py#L156), then usage-only and `[DONE]` at EOF. Bound each body to 256 KiB and each event line to 64 KiB. Require matching token counts, zero cache and no drafts. Preserve all visible whitespace; never run content. HTTP rejection, structured refusal or errors invalidate the batch. A plain-language refusal in normal content is a wrong answer, not a transport error. No partial scores.
+
+**SSE alone is insufficient.** [T003 maps cancellation, engine error and disconnect to `stop`](../.scratch/T003/basalt/serve/api/openai.py#L52). Require an independent service finish and effective control record; missing evidence fails closed. Neither T043's timing logs nor a successful HTTP status proves settings were applied. The `synthetic-v1` evidence and fixture model label are not real attestations. A separately reviewed live version would need verified build/model/template, actual launch and GEN settings, effective thinking/token cap, per-request service termination and binding, deadlines, cold resets, private handling and monitoring. Do not fabricate these fields from plans or relabel real responses as fixture data.
+
+## Sampler support and proposed minimum budget
+
+- [T003 GEN serialization](../.scratch/T003/basalt/serve/engine/process.py#L749) omits zero temperature, forwards `top_p=1.0` and integer `seed`; [parser defaults](../.scratch/T003/basalt/src/program/serve/request_parse.cpp#L26) and [prefill](../.scratch/T003/basalt/src/program/serve/request_prefill.cpp#L16) select greedy. The seed is supported, not a guarantee of identical greedy outputs. [DeepSeek template](../.scratch/T003/basalt/serve/models/deepseek41.py#L47) supports thinking off. No settings echo in SSE. This bridge accepts only T124's fixed controls and exact synthetic GEN sampling subset; no additional defaults or sampler overrides. [Config](../.scratch/T003/basalt/serve/config.py#L688) rejects positive `mirostat` and nondefault `samplers_order`, ignores nontrivial `rep_pen_slope`, and warns/ignores unknown sampling defaults. Speculation, suffix, cache and capture are not established by sampler flags.
+- After separate approval: minimum **complete T124** stock/off pilot = 24 tasks × four rounds × two arms = 96 adjacent pairs, 192 serial cold requests, 64-token cap each, **≤12,288 completion tokens**, plus eight times the sum of the 24 rendered prompt lengths. At an illustrative 100 prompt tokens each, budget ~31,488 total tokens excluding startup, independent plumbing checks and warmups. No measured throughput or wall-time estimate. Budget fresh starts or verified independent resets; an invalid batch cannot be patched by selective reruns. This is a plumbing/variation pilot, not evidence of parity or a candidate comparison.

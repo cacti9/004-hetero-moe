@@ -1,0 +1,13 @@
+# T264: synthetic CPU switch test
+
+Run `probes/ista_down32_switch_test/run.sh` from the repository root. It requires the existing `.scratch/T003/basalt` headers and IQ AVX-512 source, a C++17 compiler, Python 3, x86 AVX-512/VNNI/BMI2/F16C and CPUs 0 and 1 in the allowed affinity mask. The script regenerates `.scratch/T264/impl.hpp` from the T259 file, changing only the absolute `/down32.hpp` include to `down32.hpp`, and copies the T259 switch header unchanged. It compiles against the existing T254 implementation. Compilation and execution are confined to CPUs 0–1, nice +10, and a 1 GiB virtual-memory limit. Full transcript: `.scratch/T264/results.txt`.
+
+## Results
+
+All 34 subprocess cases passed on this host. Ordinary single-range, delayed two-thread partitioned ranges, and a three-range sentinel disjointness test produced exact per-row outputs in treatment, control and disabled modes. Treatment output is compared to independently invoked T254 pack/dot; control and disabled output is compared to the T003 stock Q8_K quantizer and IQ1_S AVX-512 row kernel, called as the fallback when `range` returns false. Sentinel checks confirm the first range does not alter rows outside its interval. Treatment and control ledger summaries matched one job, 5120 rows, expected task counts and respectively 5120 or zero treated rows. Type and token-count bypass returned false with no ledger job.
+
+Treatment and control rejected wrong geometry or rounding mode (118), false ISA predicate, invalid bounds and null blob (119), duplicate preparation (121), overlapping ranges (122), missing preparation (123), and incomplete or empty-only job on destruction (124). Treatment rejected nonfinite activation packing (120). Invalid mode exited 116. Each negative runs in a separate process because the switch intentionally uses `_Exit`.
+
+## Scope and limitations
+
+This is a synthetic header-level integration, not an engine build or actual scheduler integration. Threads are joined before exit and execute disjoint ranges; this does not establish race freedom for overlapping output or prove thread-pool lifecycle behavior. Reference treatment uses the same dot implementation, so it checks dispatch/offset/range consistency rather than independent numerical accuracy; stock checks are against the actual T003 kernel but invoked by this harness, not engine control flow. Only representative geometry, FP and argument failures were sampled, not every predicate field or ledger capacity. ISA failure is injected through the predicate; the binary itself is built with `-march=native` and must not be run on an unsupported CPU. There is no real model, device access, network, performance claim, or claim of production readiness.

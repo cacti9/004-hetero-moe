@@ -1,0 +1,47 @@
+# T120/A001 F01 — offline T119 policy and T112 artifact checker
+
+**Candidate policy derived; NO-GO for physical use.** The T104 launch environment does not require the incompatible LLK sanitizer. That is not authority to turn anything off. The new [checker](../probes/iq_factor_policy/policy.py) is an offline library only. Missing evidence blocks integration: T119 has no trusted per-handle binary digest export, no authenticated background inventory, and T112 discards the handles. No live values were used to set expectations. No vendor-linked execution, discovery, JIT, mounts, model reads or campaign actions.
+
+## Expected policy, not a probe of runtime state
+
+Verified tt-metal HEAD `cbd2992f8c73d2f440aa67626cb841eb1510b814`; vendor paths below relative to `tt_metal/`. [T119 adapter](../probes/iq_factor_preflight/adapter.cpp):24–43 reads guard values **before** preparation. Supply an independent reviewed `preflight::Policy`, not `opt` values copied into it. [verify.hpp](../probes/iq_factor_preflight/verify.hpp):15–34 defines field order:
+
+```text
+rows = externally sealed 1 or 8, one fresh isolated run/cache per specialization
+chip = 0                         # logical ChipId, NOT physical PCI index 1
+kernel_dir = <canonical lab>/probes/iq_factor_diag/kernels
+cache_root = <canonical run>/cache/tt-metal/tt-metal-cache14748238596093287689/kernels/
+Guards{false,false,false,false,false,"0000000000000","0nulloptnulloptnulloptnulloptnulloptnullopt",{}}
+```
+
+- [T104 supervisor](../scripts/run_expert_bfp8.sh):101–115 clears the namespace environment and adds an explicit allowlist, no Watcher/LLK/assert overrides. [Namespace checker](../scripts/check_expert_bfp8_mount.sh):10–13,59–68 preserves it. `llrt/rtoptions.hpp:101–112,159–172,219–226,1260–1265` gives false for sanitizer, watcher, lightweight assertions, LLK assertions and linked NoC, empty disabled-feature set, six unset sanitizer optional fields. `llrt/rtoptions.cpp:1779–1789,1917–1923,2183–2232,2470–2508,2941–2975`: Watcher hash concatenates **nine disabled-feature bits plus four flags**; sanitizer hash is `0` + six `nullopt` strings. They are not SHA digests. Preserve exact prior controls; compare disabled set separately. `jit_build/build.cpp:454–464,520–552` distinguishes Watcher, assertion modes and sanitizer. As in [T118](iq-factor-diag-review.md), LLK sanitizer **required or active** means STOP: `hw/ckernels/blackhole/metal/llk_api/llk_sfpu/llk_math_eltwise_unary_sfpu_init.h:15–20` + `tt-llk/tools/include/sanitizer/api.h:99–106,167–181`. No severity change, hook bypass, removing LaneConfig or relaxing checks. Any other policy mismatch also stops.
+- `probes/expert_bfp8/host.cpp:216` and archived `.scratch/T104/authorized-expert-bfp8/r{1,2,4,8}/device.log:23` agree on logical 0, BDF `0000:19:00.0`, physical 1. `distributed/mesh_device.cpp:1041–1047` returns local device IDs. This does **not** identify a present target. Separately retain exact ASIC, BDF, grid, clock and lifecycle/exclusion requirements of [T104](expert-bfp8-launch.md):35.
+- `llrt/rtoptions.cpp:312–318,602` appends `tt-metal-cache` to `TT_METAL_CACHE`; `jit_build/build.cpp:200–201,259,600–601` directly concatenates decimal build key, **no slash before key**, trailing slash after `kernels`. Four T104 archived `jit-audit.json` inventories agree on `14748238596093287689`, per-processor `.build_state` hashes and linker/firmware `.elf.dephash` for 84/84 records. [archive.py](../probes/iq_factor_policy/archive.py) pins the four manifest hashes and checks these facts. This is an **archival pin**, not a universal constant or inverse derivation of guards: `jit_build/build_env_manager.cpp:89–115`, `llrt/rtoptions.hpp:742–756`, `jit_build/build.cpp:733–755` include dispatch, platform and toolchain inputs. Reject drift rather than adopting another key. The 89 CQ/PCH paths agree but only 54 file digests were constant. [background.txt](../probes/iq_factor_policy/background.txt) is the path list, **not** trusted contents. T104 postflight does not prove which PCHs exist at an earlier phase.
+
+## Contract and independent predictions
+
+`policy.py:62–100,162–248` takes an absolute independently supplied run, rows, three retained handles in factory order, trusted T119 projection **after** full `verify`, background SHA-256 map and independent image witnesses. In-process structures, no CLI or parsing of untrusted serialized snapshots. [Tests](../probes/iq_factor_policy/test_policy.py):27–76 illustrate the projection. `snapshot={policy,build_key,kernels}`; each kernel `{handle,source,full_name,cta,text}` has `text` in processor order. Preserve T119's additional checks and `recheck` on the same objects (`adapter.cpp:46–141`), including CB/DRAM/RTA identity. No guessed handle IDs or kernel suffixes. Canonical `role/<uint64>/` must match the retained handle and artifact location (`impl/program/program.cpp:3477–3483`). Check T112 source pins, CTAs, exact generated includes/defines including isolate wrapper, and byte-exact full descriptors. `jit_build/genfiles.cpp:863–902,928–986,1223–1317` defines the rendering, including a repeated PACK-only `unpack_src_format` array. One fresh variant per role only. Exact inventory = 89 independently anchored background + 50 application files. Reject directory drift, links, nonregular/oversize files, missing artifacts, nonempty build logs, processor state or link metadata drift. `.o` identity and `.o.dephash` dependency paths are corroboration, not proof of compile flags or object authenticity. No `assert`-only enforcement.
+
+**Do not directly pin T112's modeled descriptor bytes.** `probes/iq_factor_diag/build.py:51–69` flattens array whitespace and patches both kinds of header alike. In contrast, `impl/program/program.cpp:3449–3454`, `impl/kernels/kernel.hpp:512`, `impl/kernels/kernel.cpp:1266–1273`, `jit_build/jit_build_options.hpp:40–44`, `jit_build/genfiles.cpp:1122–1152`, `jit_build/data_format.cpp:183–216,266–289,315–339` predict different register formats for data-movement headers. With CB order 0,1,2,16,17:
+
+|Header|unpack src = pack dst|unpack dst|pack src|fidelity / approx / FP32 DEST|
+|---|---|---|---|---|
+|compute|5,15,0,5,0|5,15,0,5,4|5,6,0,5,0|4 / false / true|
+|reader & writer|5,15,0,5,0|5,15,5,5,5|5,6,5,5,5|255 / true / false|
+
+Both use half sync. The **unused DM register entries** at c₂ and c₁₇ differ from the synthetic T112 headers; this is not permission for TF32 on compute c₂. Predicted compute/DM header SHA-256: `40c3618fe2207c3549b08b144a18157de0d0960ef28c84c080d84ab47cb566fa` / `fdf7d3ee5a13c83491d5bedd33ca465c7b83d8dbcbdc4e5af9d358b0bd3dcd92`. These are predictions only. Flags and descriptors do not encode sufficient proof of M1 vs M8; require retained CTA, immutable source and image association.
+
+**ELF binding:** `images[handle]` is an ordered list of `{handle,full_name,cpu,elf,xip,packed}`. Last three are independent SHA-256 witnesses for the original ELF, XIP dump and actual in-memory packed bytes. Require NCRISC, BRISC, TRISC0/1/2 respectively. Verify ELF32 LE RISC-V executable, per-processor archived entry, header/segment layout, bounded aligned loads and matching text size plus full hashes. XIP is **not** byte-identical to the original; compare headers, independently bind both digests and hash concatenated word-rounded XIP PT_LOAD file contents against the loaded image. `llrt/tt_elffile.cpp:440–499,702–729`, `llrt/tt_memory.cpp:33–52,62–108,122–130` explain loading and word counts. This conservative parser rejects unsupported layouts, not a full ELF verifier. If the optional XIP dump is missing, stop. T119 records positive text sizes only (`adapter.cpp:121–126`). A separately reviewed trusted exporter would need the exact `k.binaries(s.build_key)` pointers and `ll_api::memory::process_spans` in order (`impl/kernels/kernel.hpp:508`, `llrt/tt_memory.h:85–91`), plus trustworthy original/XIP file witnesses tied to preparation. **Never generate expected image hashes by scanning the very files submitted for checking.** No such live evidence exists here. No trusted transport or provenance is supplied by this Python code.
+
+Run `audit` only on an immutable private evidence tree; hold the initial inventory separately and require `recheck` equality before submission and at postflight. No hostile-concurrent-writer safety is claimed. Missing independent background/ELF anchors, unknown specialization, unreviewed paths, changed snapshots or any checker error mean stop. `factory.hpp:47–58` and `host.cpp:55–76` still lack handle retention, interposition and supervised evidence persistence. No attempt to learn them from hardware. Separate policy review, seal, lifecycle, pre/postflight and authorization remain mandatory.
+
+## Offline validation
+
+From lab root with `.scratch/T120/` present:
+
+```sh
+taskset -c 0 python3 -IBS probes/iq_factor_policy/archive.py > .scratch/T120/archive.log
+taskset -c 0 python3 -IBS probes/iq_factor_policy/test_policy.py > .scratch/T120/regression.log
+```
+
+[Archive log](../.scratch/T120/archive.log); [regression](../.scratch/T120/regression.log): **4 positive checks** (M1 and M8, initial and identical recheck), **204/204 negative cases rejected**. Includes missing evidence, policy/guard drift, role swaps, alias/traversal/overflow, stage and descriptor substitutions, XIP header/segment corruption, same-length stale files, links, FIFO and intermediate drift. Synthetic trees only; dummy payloads exercise predicates, not Metalium, linker correctness, actual launchability or device state.

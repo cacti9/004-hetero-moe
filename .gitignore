@@ -1,0 +1,7 @@
+# Lab-local model packs, captures, generated binaries, agent transcripts, and standalone kit exports.
+/.scratch/
+/.memory/
+/nvidia-tt-hints/
+/nvidia-tt-hints-v1.0.zip
+__pycache__/
+*.pyc

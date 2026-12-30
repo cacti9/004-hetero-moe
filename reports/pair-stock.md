@@ -1,0 +1,33 @@
+# T134/A001 B09 — shared-X native M8 pair, stock six-slot return
+
+**Use two unweighted BF16 returns as the order-preserving control.** It has exactly [T122](pair-merge.md)'s padded host payload, two reads rather than one, and no ninth wave, weighted partial, route-weight transfer or new reduction order. No timing or device claim. This is a linked factory and executable host-only reference, not a launcher.
+
+## Matched construction
+
+[Factory](../probes/pair_stock/factory.cpp) `full_expert::build_matched` requires a caller-owned single 11×10 mesh, [T104 kernel directory](../probes/expert_bfp8/kernels) and [frozen activation directory](../probes/expert_host/kernels). It constructs two five-workload serial controls with [unchanged T104 build_small](../probes/expert_bfp8/factory.hpp), plus eight pair workloads. Both arms reference the same six resident DRAM weight allocations and synthetic host streams, but have separate intermediate and output allocations. Pair has one shared X; each serial arm has its own X. Allocations, programs and workloads are retained together; duplicate DRAM bases rejected except intentional sharing. Payload order within each synthetic bank is gate, up, down; one upload per matrix would be required before comparison. No upload or dispatch implemented.
+
+[Shared owner plan](../probes/pair_stock/pair.hpp) implements [T095](expert-pair.md): concatenate AG, AU, BG, BU, slice 110/110/68; AH then BH 110/34; AD then BD 110/110/100. One core per owner, restarted at core 0 per workload. Owner n stays local to its own matrix including the down split. Per-owner runtime bases and n, common compile metadata checked across the wave, one reader/writer/compute set per wave. No mixed geometry or intra-wave dependencies. Require queue-order visibility and writer fences. Serial: gate, up, activation, down 110/50, then repeat for second expert.
+
+* Unchanged group-8/depth-8 projection reads in ascending K, `k*Nt+n`, Kt 160 or 72. HiFi4 FP32 DST, BF16 boundary at gate/up, full-tile clamped SwiGLU bridge, BF16 hidden, BF16 down. CB0/1/16 projection `8×512 + 8×1088 + 512 = 13,312 B/core`; bridge `3×2048 = 6,144 B/core`. Peak across 110 cores 1,464,320 B payload, not pooled. Excludes binaries, stacks, reservation, alignment and DST. No extra pair CB. No on-chip multicast.
+* [T034 DST invariant](expert-dst.md) remains mandatory: ordinary acquire **does not clear**. One section per core per program, FP32 SyncHalf, projection accumulates slot 0, activation copies 0 and 1 then packs 0, ordinary release clears active half. Require clean first half on entry for every participating core (including cores previously idle), compatible completed prior releases and no interrupted handoff. No reuse after unknown/failed prior state. No proof here of firmware state or hardware release behavior.
+* [Routes](../probes/pair_stock/pair.hpp) validates a complete snapshot of 1–8 rows × six unique slots per token (expert IDs 0…383; two local resident IDs), nonempty exact CSR membership and no duplicate slot. Serial packs each dense CSR separately. Pair packs the union at physical row t with zero holes. Halfword index `128*(c/16)+16*t+c%16`, integer division. Validate selected words in **both** private returns before widening into `6*t+k` FP32 rows. No changes to other slots or router weights. A nonowned row inside the union may be nonzero. Stock CUDA still performs weighting, original slot order and shared addition; no claim of numerical identity to native IQ experts.
+
+## Bytes per two-expert visit
+
+|Mode|Blocking write(s)|Blocking read(s)|Host payload B|Waves|
+|---|---:|---:|---:|---:|
+|Two T104 visits|2×81,920|2×81,920|327,680|10|
+|Stock pair|81,920|2×81,920|245,760|8|
+|T122 partial|81,920|163,840|245,760|9|
+
+These are **compact 8×32 pages padded to all eight rows**, not 32-row transfers (four times the payload) or selected-row transfers. For a,b selected rows, union u, hypothetical row-compact BF16 minimum ignoring alignment, metadata, extra kernels and synchronization: serial `20,480(a+b)` B; pair `10,240(u+a+b)` B. Disjoint sets save zero compact bytes. Host FP32 useful gather `20,480u` vs `20,480(a+b)` B; scatter unchanged `20,480(a+b)` B. At [T132](ista-pair-replay.md) 180-home pairing, **pairs only**, T099/T073 padded serial 591.5/1,502.4 MB → stock 443.6/1,126.8 MB; ideal selected-row serial 90.0/225.2 MB → pair 77.2–83.4/193.6–211.8 MB using overlap bounds. Selected-row transport is not implemented. T132's weighted all-in charges cannot price this return path.
+
+Logical kernel DRAM **111,124,480 B** in either arm: `69,120×(512+1088) + 608×512 + 144×3×512`; extra local bridge zeros 442,368 B. Avoid T122 merge's 327,680 B DRAM traffic. Six resident matrices 75,202,560 B; pair including X, two Y and six intermediates 75,669,504 B; matched allocations with serial controls 76,218,368 B before allocator padding.
+
+## Evidence and stopping point
+
+`taskset -c 2,3 bash probes/pair_stock/offline.sh` from root. [CPU log](../.scratch/T134/check.log), [build](../.scratch/T134/build.log), [symbols](../.scratch/T134/symbols.log), [ELF headers](../.scratch/T134/objects.log).
+
+* [CPU-only executable](../probes/pair_stock/test.cpp): deterministic dense native BFP8_B synthetic pages (64 exponent blocks, four faces, signed magnitude × `2^(e−133)`), ascending K FP32 and RNE BF16 boundaries. Singleton, full identical, partial with holes, and disjoint with padding matched exact selected stage bits and full FP32 six-slot scatter, including inactive sentinels. Checked 86,368 mask pairs, 24 negatives including misowned/duplicate slots, schedule corruption, swapped/aliased returns and nonfinite selected rows; ignored poisoned nonowned lanes. Both arms share scalar math and decode; not an independent fidelity oracle, NoC or SFPU emulator.
+* [Build](../probes/pair_stock/build.py): link-only `factory.so` with undefined-symbol checking, no opener or enqueue, never loaded. 13 Blackhole relocatables from unchanged kernel sources with archived T104 descriptor hashes checked against its audit and compute FP32 DST/HiFi4 verified. No live JIT, kernel link or device factory instantiation.
+* Stop before execution: allocator layout, accessor equality, actual descriptor generation, clean entry across programs, relocated-row device parity and ordered completion remain unverified. A future separately approved harness would need T104 lifecycle and safety gates, generation/ownership validation, poisoned per-stage readbacks, exact cross-arm comparisons plus an independent numerical reference, matched alternating staged controls and quarantine/fallback for both results on any failure. No dispatch authorization, overlap assumption or engine cutover.

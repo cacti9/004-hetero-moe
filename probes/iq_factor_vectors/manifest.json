@@ -1,0 +1,131 @@
+{
+  "version": "T111-v1",
+  "seed": 111001,
+  "shape_mkn": [
+    8,
+    512,
+    32
+  ],
+  "cancel_col01_prefix7_final": [
+    [
+      103275,
+      103275
+    ],
+    [
+      0,
+      918
+    ]
+  ],
+  "bf16_final_ties": 6,
+  "bf16_changed_lanes": {
+    "never_reset_dot": 247,
+    "stale_previous_dot_within_slab": 247,
+    "stale_dot_at_slab_crossing": 151,
+    "repeat_first_slab_r8": 128,
+    "clear_acc_at_slab": 222,
+    "clear_acc_each_group": 254,
+    "drop_offset": 222,
+    "negate_offset": 222,
+    "double_sign_on_offset": 214,
+    "forget_div8": 222,
+    "shift_sum_row": 255,
+    "shift_sum_group": 160,
+    "direct_dot_signed_c": 237,
+    "unsigned_c": 247,
+    "swap_coeff_faces": 253,
+    "swap_metadata_nibbles": 252,
+    "stale_scale": 215,
+    "early_scale": 163,
+    "late_scale": 192,
+    "swap_k7_k8_pages": 237,
+    "row_major_x_instead_of_faces": 256,
+    "bf16_c": 109,
+    "bf16_partial": 129
+  },
+  "files": {
+    "x.bf16": {
+      "bytes": 8192,
+      "sha256": "3e12d0f47a862b708473bd8338dc8d9c8d532bd8c725d059509d64da71102127"
+    },
+    "direct.bfp2": {
+      "bytes": 5120,
+      "sha256": "dc2866d698d715d061a76ddc7a8a62e5fac270855fe0dd6b2fe21042b50b041d"
+    },
+    "direct.meta": {
+      "bytes": 384,
+      "sha256": "5383e7f5a6d87dad0fc78113c4ff45c6a427c3cd49232fa6d67de8dafe3f903f"
+    },
+    "folded.bfp2": {
+      "bytes": 5120,
+      "sha256": "66005edaa9d576031b38653fe41d9c4adb5b59b26c9006cb2ae7a40a3952f4de"
+    },
+    "c.f32": {
+      "bytes": 2048,
+      "sha256": "de8a1a95d7d84fa169b55db5e6a9535877acc092a0362c5c2e4b4550123e68a3"
+    },
+    "r8.f32": {
+      "bytes": 512,
+      "sha256": "2034da85eb69c4d1afc899b3b826af95990f5339023de21d42c58090f7363acd"
+    },
+    "r.i32": {
+      "bytes": 512,
+      "sha256": "4d67cd7afbdb23c7751466df26400ed1adfc5a0a85f4b75976dd27f4d0b1eef6"
+    },
+    "p.i32": {
+      "bytes": 16384,
+      "sha256": "89323773fbd0ca8f5a6314310464b877a6eeb517f5af5d5406684c81037ffa5a"
+    },
+    "folded_p.i32": {
+      "bytes": 16384,
+      "sha256": "69946bc5b7ee1ffbbadf86cd5f197462d5a57202d12384202b68431b051ca615"
+    },
+    "corr8.i32": {
+      "bytes": 16384,
+      "sha256": "7f30db3bdc006f7fe1cd3bf21258e6d41f589373a5335b4a301177db861bc4c8"
+    },
+    "term16384.i32": {
+      "bytes": 16384,
+      "sha256": "0f7f41f41f02141a2c6769551f5bc5e81e53fff5ed1317421ce110868c381e0f"
+    },
+    "acc16384.i32": {
+      "bytes": 16384,
+      "sha256": "1f358ef19c41ac35ce1b02a2eb658352b52917189cdc1e666746644b73faf5cd"
+    },
+    "prefix.f32": {
+      "bytes": 16384,
+      "sha256": "a0c1fba4a1f08691799ab2787027adcc68f9b09c96cef3a1ed54e8ff7f549c85"
+    },
+    "expected.f32": {
+      "bytes": 1024,
+      "sha256": "f168b1935ed550b10b7bdfec7b4741d0633f0a90ab2d2b82aff801719cba35ba"
+    },
+    "expected.bf16": {
+      "bytes": 512,
+      "sha256": "4f16cdee2c11bfccfb67cb9545551db07cd60364ab87c3db4e524ea6f524e3ae"
+    }
+  },
+  "T106_manifest_sha256": "da6bdf9f05d973edf02990fe9377601b178a82b8d93d12c0d7fa4ae9a43f69fa",
+  "real": {
+    "gate": {
+      "weights": 11796480,
+      "pages_sha256": "8f6a9232cbc01a4e42bb99aaa9657d1c2efdade608bedc33690f8414c2b0e4a7",
+      "c_sha256": "429f8ee44b74d1fe09e4957852dcba5fc2a7163c38d0d07ffd8fe798321af1d3",
+      "fp32_kn_sha256": "da72903d0e313eeb6c9d9c8c9d4f63e948d594ae4ef179611b9251a46112b0b1",
+      "negative_c": 184042
+    },
+    "up": {
+      "weights": 11796480,
+      "pages_sha256": "dc01c946a7855c04f6ad6c10f92b918f0e0528f5daafca917158bf2077f548b2",
+      "c_sha256": "a1eee2d0f009838a1938cbf6bb88eae748226c9273594dfcbf9f6590d41def1a",
+      "fp32_kn_sha256": "2eab9383c2e5670428e2f57da06d69f754abc4dc7f197f81a654f9657d23ce53",
+      "negative_c": 184225
+    },
+    "down": {
+      "weights": 11796480,
+      "pages_sha256": "3fdce4e6d2b9a2e7ec2fd6116063a4f204bd9f555befedc17e84147ec5cdbfbd",
+      "c_sha256": "df030a4d9444655fde52dbf4d717a615d341ef0a50d2c27ef24865ef964c420c",
+      "fp32_kn_sha256": "a64a7d95422475d9368c1586f6cfdd1d1c9d64455c7ffe8a1f90a0acf35a210b",
+      "negative_c": 184210
+    }
+  }
+}

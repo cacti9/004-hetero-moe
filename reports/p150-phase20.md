@@ -1,0 +1,9 @@
+# Phase 20 · five serving modes (T444, 2026-12-29)
+
+`speed2`, `stq225-dual` and `mxfp4-dual` use both serial-bound P150a cards and the T400 ranks 55–129 bank. `stq225-stock` and `mxfp4-stock` use only the 5090. `speed`, `ram`, `ram2` and `ram2-lite` were retired. The shell wrapper delegates mode selection to `scripts/p150_service.py`. Later changes retain the five-name allowlist: [Phase 21](p150-phase21.md) adds the automatic dual-card canary and [Phase 22](p150-phase22.md) selects a striped overlay only for `stq225-dual`. Its original runtime remains available for rollback.
+
+The frozen installer receipts still record the old install. Their checksums remain mandatory, but historical entries are not active paths. The `speed` tree is a hash template only. All five profiles passed offline artifact and identity checks at 8192 and 262144 before and after deletion; the CLI rejected all four retired names and `hybrid2`. Daily tests passed 13/13; STQ and installed profiles 6/6. No device or service checks ran.
+
+Removed the four deployed trees, v1/T384 and its unused scratch bank copy, and isolated old runtimes and compiled artifacts in T388/398/401/404/406/407/408. Kept the T384 source manifest referenced by T400, shared T392 and T407 rebuild inputs, model packs, all active trees and all receipts. Verified live path selection, distinct inodes and single links, both locks, fuser/lsof, per-file identity before unlink, and 18,155 unchanged protected entries. No session cleanup.
+
+Logical bytes removed: 30,344,671,212 deployed + 32,645,469,327 scratch. Btrfs shared extents mean these sizes are not additive physical savings. After sync, **31,223,664,640 bytes (29.079304 GiB)** more were available on ResourceVol, **161.032887 → 190.112190 GiB**. Home stayed at **276.416908 GiB**. `.scratch/T444/done.json` SHA-256 `21262cb79f13ea88ab686a450bf377f161e1d2f6e7b506cccaab918c30f7a95a`.

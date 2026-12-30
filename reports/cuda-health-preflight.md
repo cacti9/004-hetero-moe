@@ -1,0 +1,5 @@
+# T035 lead preflight — metadata only, no CUDA launch
+
+The diagnostic source seal verified as `8747da072d3f54a9cb14e00a7cb07fa72eee059d4325c3e20aa9366328600089`. `realpath /sys/bus/pci/devices/0000:01:00.0` confirms the path through `0000:00:01.1`. The endpoint's three `aer_dev_*` totals read zero. `find -H /sys/bus/pci/devices/0000:00:01.1 -maxdepth 1 -name 'aer*'` returned only `aer`, an empty directory. Neither the three device totals nor the three root aggregate totals are exposed there. Missing is not zero. The boot _OSC message granting OS AER control is not counter evidence.
+
+`probes/cuda_health/guard.py:205–223` requires all six root files. Do not consume the one-shot. A future diagnostic revision would need a separately reviewed, explicit coverage policy for this platform; retain endpoint checks, reject disappearing counters or new errors and disclose reduced root visibility. This finding says nothing about actual CUDA transfer health. No accelerator opened, and T029 remains blocked.

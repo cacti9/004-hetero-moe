@@ -1,10 +1,10 @@
 # DeepSeek V4.1 Flash 1214 on RTX 5090 + two P150a cards
 
-Import each M-heading as a milestone and each checkbox as a task. Start with M1. Record commands, results and decisions against each milestone before moving on.
+The headings below are provisional phases, not campaign IDs. Start with campaign M01 (hardware, formats and capacity), M02 (engine and baseline), then M03 (communication). Record commands, results and decisions against each milestone before moving on.
 
 ## Objective
 
-Reduce host RAM use on Arch Linux (96 GB DDR5, 32 GB RTX 5090, two 32 GB P150a cards). Prioritize correct single-user coding inference without expert reads from SSD after warmup. Track Engram reads separately. Aim for 262,144 tokens of context. Treat 1.75 bpw and stretch 2.25 bpw as capacity hypotheses.
+Reduce host RAM use on Arch Linux (96 GB DDR5, 32 GB RTX 5090, two 32 GB P150a cards). Prioritize correct coding inference without expert reads from SSD after warmup. Test single-stream and small-batch decode (1/2/4/8 independent requests where supported). Distinguish actual batched rows from queued requests, speculative verification and prefill. Report aggregate throughput and per-request latency. Track Engram reads separately. Aim for 262,144 tokens of context. Treat 1.75 bpw and stretch 2.25 bpw as capacity hypotheses.
 
 ## Starting design
 
@@ -23,7 +23,7 @@ Keep attention, KV, routing and shared experts on the 5090. Assign selected rout
 
 ## M3 — Validate one P150
 
-- [ ] Implement a 5120 → 2304 → 5120 gated expert in TTNN. Compare BF16 and BFP4_B against reference outputs with explicit error tolerances.
+- [ ] Implement a 5120 → 2304 → 5120 gated expert in TTNN. Compare BF16, BFP4_B and, if supported, BFP2_B against reference outputs with explicit error tolerances. Verify storage and matmul support separately.
 - [ ] Replay 0–6 selected experts per row from a resident pool. Check weighted sums, latency and actual bytes per expert including padding.
 
 ## M4 — Choose placement and storage

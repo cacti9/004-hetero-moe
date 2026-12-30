@@ -1,0 +1,36 @@
+# T154 · Matched SM120 grouped-cost control (compile/link only)
+
+**Build and CPU fixture checks passed. No CUDA binary, device discovery, engine or benchmark ran. No cost estimate yet.** The comparison is [T149](fp4-gpu.md)'s grouped, decoded type 39 with Q8_1 activations, **not** FP4 tensor-core MMA. [T152](fp4-type39.md) tested real weight conversion; this probe has no model input. Type 19 is IQ1_S, a homogeneous 19/19 control present in [T049](ista-placement.md), not every layer of the mixed IQ1_M pack.
+
+## Offline evidence
+
+`bash probes/fp4_gpu_control/build.sh` from the lab root is **build-only plus a separate CPU fixture test**. [Script](../probes/fp4_gpu_control/build.sh) checks clean T003 Basalt `b9761d8d944888a0b8de5b568f7e4b24e1f1580d`, uses isolated bwrap with read-only source, probe, system and CUDA toolkit, private network and synthetic `/dev`, no `/sys`, empty CUDA visibility and writes under `.scratch/T154`. Sequential compiler calls, `nvcc --threads 1`, `compute_120 → sm_120` explicit, no native discovery. Builds fresh `iq_kernels.cu`, `ops.cu` and their `row_norm`/`exl3_kernels` link dependencies; no model engine or reused executable. [Log](../.scratch/T154/build.log) and [link map](../.scratch/T154/link.map#L586) show the retained harness, `put_words` and `native_expert_grouped_clamped`. `link-check` mode 0600; its [main](../probes/fp4_gpu_control/control.cpp#L143) unconditionally returns 77. No launcher or runtime opt-in.
+
+[CPU test](../probes/fp4_gpu_control/test.cpp) checked deterministic generation and scalar oracle for all five blobs, exact Q8 representation of inputs, nontrivial clamping, finite nonzero distinct neighboring outputs and all 20 M × arm plans (pointers, counts, starts, roles, tokens, unique complete scatter). No CUDA dependency in test. This does **not** test device-side layout, kernel launch, timing or output.
+
+## Matched experiment design
+
+[Fixtures](../probes/fp4_gpu_control/fixture.hpp) use 5120→2304→5120, contiguous gate | up | down, no tails. IQ: 50 B per 256 K (positive FP16 d, random valid 11-bit grid indices, odd multipliers and shift signs); MX: 17 B per 32 K (119–122 exponent, j and j+16 paired). Full row bytes gate/up and down respectively 1000/450 and 2720/1224. Matrix sizes 2,304,000 vs 6,266,880 B. Verify the actual [layout](../.scratch/T003/basalt/src/kernels/cuda/iq_kernels.cu#L295) and support before use; never pad every IQ blob to MX width. Distinct deterministic weights per ID; replicas identical. These are legal workloads, **not** matched numeric representations of the same trained weights. Same token prefix, clamp 10 and Q8 input buffer for every arm at each M=1,2,4,8 **rows per expert**.
+
+|arm ID|same-stream calls|weight bytes per unique set|purpose|
+|---|---|---:|---|
+|0 ONE_IQ|1 IQ (ID 3)|6,912,000|isolated reference|
+|1 ONE_MX|1 MX|18,800,640|isolated replacement|
+|2 ALL_IQ|4 IQ together|27,648,000|all-IQ layer share|
+|3 SPLIT_IQ|3 IQ then 1 IQ|27,648,000|same weights, two dispatches|
+|4 MIXED|3 IQ then 1 MX|39,536,640|replace only slot 3|
+
+Every group receives tokens 0…M−1. [Plans](../probes/fp4_gpu_control/fixture.hpp#L120) preserve global `[token,slot]` destinations while rebasing group starts per bucket, with compact pointer, start, group count, destination and token words as in [window decode](../.scratch/T003/basalt/src/models/deepseek41/ops_kernels_routed.cpp#L100). [Dispatch](../probes/fp4_gpu_control/control.cpp#L65) runs real [put_words](../.scratch/T003/basalt/src/models/deepseek41/ops.cu#L189) + [clamped grouped kernel](../.scratch/T003/basalt/src/kernels/cuda/iq_kernels.cu#L722) per nonempty homogeneous bucket. Exact caps ng and ng×M, distinct plan slots, shared scratch reused serially. One MX group never meets the [cp.async selection threshold](../.scratch/T003/basalt/src/kernels/cuda/iq_kernels.cu#L525), even at M=8. M=1 uses the same window contract, not the separate single-token plan path. No claim about more MX groups, route distributions or parallel streams.
+
+## Correctness gate for any future authorized test
+
+[CPU oracle](../probes/fp4_gpu_control/fixture.hpp#L61) independently decodes the signed IQ grid with ±1/8 shift ([device dot uses offset grid](../.scratch/T003/basalt/src/kernels/cuda/iq_kernels_vecdot.cuh#L278)), or doubled MX lookup × half-scale. Inputs have exact power-of-two Q8 scale per block. FP64 dot sums rounded to FP32, gate capped above, up clamped symmetrically, SiLU product, then hidden Q8 codes rounded ties away from zero against FP32 peak/127 and reconstructed with FP16 scale before down. CPU clamp-hit counts (gate or up out of bounds) 1378–1459 of 18,432 for IQ and 3653 for MX. CPU reduction and exp differ from CUDA; the **provisional** per-row relative L2 gate <0.005 checks same-quantizer arithmetic, not error versus FP32 activations. Do not relax after observing results without diagnosing divergence.
+
+[Untested runtime checks](../probes/fp4_gpu_control/control.cpp#L78) would run before and after all timing: every slot and arm, output NaN fill, 256 B end guards and unused tail, finite rows vs oracle, exact numeric equality across rotations and all-IQ split, byte equality of unchanged mixed rows vs IQ and replaced rows vs isolated MX, corresponding IQ singleton check. Reject missing postcheck, CUDA errors or abnormal exit; guards are not an out-of-bounds proof.
+
+## Timing and interpretation (planned only)
+
+- Hot repeats set 0. Rotating cycles through 24 disjoint copies (same bytes, distinct addresses). Total weight allocation 1,114,767,360 B plus CUDA context, kernel modules, input, scratch, plans and outputs. Touched weight ranges per rotation: 158.20/430.31/632.81/632.81/904.92 MiB by arm. Not measured traffic, guaranteed hit/miss, streaming from host or eviction cost.
+- [Sampler](../probes/fp4_gpu_control/control.cpp#L112) warms one full cycle before each 24-dispatch-window sample. CUDA stream events and synchronized host steady clock in µs per window, not per token. Twenty blocks with cyclic arm order and alternating locality order, paired by M, locality and trial. Includes compact plan generation/submission on host, device plan uploads, launches, clamped hidden Q8, down and scatter. Events can include stream starvation. Excludes input Q8 quantization (shared once), routing and tier lookup, weights transfer, oracle, row weighting/reduction and shared branch. No graphs.
+- Compute **paired differences before summarizing**: `1−0` isolated; `3−2` split penalty including changed grid utilization, not pure launch latency; `4−3` replacement conditional on split; **`4−2` total incremental cost**. Last equals sum of the preceding two in each trial, not generally for medians. Report both clocks separately, median and range of 20 block means/deltas and paired ratios to baseline; not per-request p99. Do not infer model tokens/s or multiply by top-k blindly.
+- **Blocked:** independent review, explicit device authorization and external single-card admission, timeout/resource/cleanup controls, environment and kernel-default checks, actual numerical and timing qualification. Real integration still needs placement displacement, other IQ types, prefill consistency, routing and fallback work from T149. A link check grants none of these.

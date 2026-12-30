@@ -1,0 +1,659 @@
+--- a/src/models/deepseek41/ops_kernels_attn.cpp
++++ b/src/models/deepseek41/ops_kernels_attn.cpp
+@@ -1,5 +1,8 @@
+ // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
+ #include "models/deepseek41/ops_kernels_internal.hpp"
++#ifdef BASALT_T166
++#include "serial.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -242,6 +245,9 @@
+     const int rows = m_.batch_rows();
+     const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
+     constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
++#ifdef BASALT_T166
++    if (rows != t158::TMax || g_.n_used != t158::K || g_.n_embd != t158::D) return t166::run.reject(err);
++#endif
+     if (!sc_->experts) {   // the card's expert staging, once for every session
+         CardScratch& c = *sc_;
+         const Staging st = staging();
+@@ -286,8 +292,16 @@
+     d_join_ = sc_->d_join;
+     d_peer_join_ = sc_->d_peer_join;
+     DsModel::SharedTier& shared = m_.shared_tier(card_);
++#ifdef BASALT_T166
++    constexpr size_t bank_capacity = 2 * t158::Floats;
++    const bool fresh_bank = !shared.h_rows;
++#endif
+     if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
++#ifdef BASALT_T166
++        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, bank_capacity * sizeof(float), kMapped) != cudaSuccess)) {
++#else
+         (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
++#endif
+         (void) cudaGetLastError();
+         err = "deepseek41: cannot allocate the pinned expert staging";
+         return false;
+@@ -300,6 +314,11 @@
+         err = "deepseek41: cannot map the expert rows";
+         return false;
+     }
++#ifdef BASALT_T166
++    if (fresh_bank) {
++        if (!t166::run.attach(h_rows_, d_rows_, bank_capacity, err)) return false;
++    } else if (!t166::run.banks(h_rows_, d_rows_)) return t166::run.reject(err);
++#endif
+     return true;
+ }
+ 
+--- a/src/models/deepseek41/ops_kernels_routed.cpp
++++ b/src/models/deepseek41/ops_kernels_routed.cpp
+@@ -1,5 +1,8 @@
+ // src/models/deepseek41/ops_kernels_routed.cpp - KernelOps routed and shared experts: window lookup, id waits and the shared-expert graphs.
+ #include "models/deepseek41/ops_kernels_internal.hpp"
++#ifdef BASALT_T166
++#include "serial.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -27,6 +30,9 @@
+     // Submit pending copies before arming the next share. Flush the primary stream first so a deferred peer wait
+     // overlaps the already-queued head graph of this layer.
+     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
++#ifdef BASALT_T166
++    if (peer || tl != il || !tier_->serial_ram()) return t166::run.reject(err);
++#endif
+     PeerArm armed;
+     if (peer) {
+         (void) cudaStreamQuery(st);
+@@ -39,7 +45,14 @@
+         if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
+         armed.peer = peer;
+     }
++#ifdef BASALT_T166
++    if (cudaStreamSynchronize(st) != cudaSuccess ||
++        cudaGetLastError() != cudaSuccess) return t166::run.reject(err);
++    sc_->ids_read = true;
++    if (!t166::run.prepare(il, T, K, h_ids_, h_x_, h_rows_, d_rows_, err)) return false;
++#else
+     await_ids(st, T * K);
++#endif
+     // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
+     int32_t uniq[core::ExpertTier::kMaxK];
+     int nu = 0;
+@@ -90,7 +103,9 @@
+     }
+     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
+     // the experts still being read from the file follow it
++#ifndef BASALT_T166
+     core::JoinWord jw;
++#endif
+     CpuJoin join;
+     if (cpu) {
+         tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_);
+@@ -298,6 +313,37 @@
+         rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
+                       ? ex_rows_ + (size_t) r * n
+                       : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
++#ifdef BASALT_T166
++    if (!t166::run.choose(rp.p, T * K, ex_rows_, err)) return false;
++    const bool overlap_ok = t166::serial(
++        [&] {
++            if (!overlap_fn_) return true;
++            auto fn = overlap_fn_;
++            void* ctx = overlap_ctx_;
++            overlap_fn_ = nullptr;
++            overlap_ctx_ = nullptr;
++            return fn(ctx);
++        },
++        [&] { join.now(); },
++        [&] {
++            if (reading) {
++                if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
++            }
++            return tier_->await_reads(err);
++        },
++        [&] {
++            const bool launch = cudaGetLastError() == cudaSuccess;
++            const bool drained = cudaDeviceSynchronize() == cudaSuccess;
++            return launch && drained && !tier_->tier_failed();
++        },
++        [&] { weighted_sum_window(rp, w, T, K, n, out, stream, shared_out); },
++        [&] {
++            if (cpu || reading) tier_->promote(tl, lk);
++            tier_->mark_gap(st);
++            if (!tier_->tier_failed()) tier_->pump(-1, 2 + T);
++        });
++    if (!overlap_ok) return t166::run.reject(err);
++#else
+     if (p2p_join) {
+         kernels::wait_word(d_peer_join_, peer_seq, stream);
+     } else if (cpu || reading || on_peer) {
+@@ -331,11 +377,13 @@
+     jw.raise();
+     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+     tier_->pump(-1, 2 + T);
++#endif
+     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
+     sc_->ids_read = false;
+     return overlap_ok;
+ }
+ 
++#ifndef BASALT_T166
+ // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
+ // A launch that failed never writes them.
+ void KernelOps::await_ids(cudaStream_t st, int n_ids) {
+@@ -362,6 +410,7 @@
+     core::window_sync::host_sync(st);
+ }
+ 
++#endif
+ // With `shared_out` set, the head has queued the shared expert, and the weighted sum adds its result.
+ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
+                 std::string& err) {
+@@ -385,6 +434,9 @@
+     // Submit pending copies before arming the next share. Flush the primary stream first so a deferred peer wait
+     // overlaps the already-queued head graph of this layer.
+     core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
++#ifdef BASALT_T166
++    if (peer || tl != il || !tier_->serial_ram()) return t166::run.reject(err);
++#endif
+     PeerArm armed;
+     if (peer) {
+         (void) cudaStreamQuery(st);
+@@ -397,8 +449,15 @@
+         if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
+         armed.peer = peer;
+     }
++#ifdef BASALT_T166
++    if (cudaStreamSynchronize(st) != cudaSuccess ||
++        cudaGetLastError() != cudaSuccess) return t166::run.reject(err);
++    sc_->ids_read = true;
++    if (!t166::run.prepare(il, 1, K, h_ids_, h_x_, h_rows_, d_rows_, err)) return false;
++#else
+     if (shared_out) await_ids(st, K);
+     else core::window_sync::host_sync(st);
++#endif
+     core::ExpertTier::Lookup lk;
+     if (!tier_->lookup(tl, h_ids_, K, lk, err)) return false;
+     const int n_fetched = tier_->fetch(tl, lk);
+@@ -424,7 +483,9 @@
+     }
+     // then the CPU's share: it takes longest, and the pool's workers run it while the main card's share launches;
+     // the experts still being read from the file follow it
++#ifndef BASALT_T166
+     core::JoinWord jw;
++#endif
+     CpuJoin join;
+     if (cpu) {
+         tier_->start_cpu(tl, h_x_, lk, h_rows_);
+@@ -610,6 +671,37 @@
+         rp.p[k] = (lk.dev[k] || (p2p_direct && lk.peer[k]))
+                       ? ex_rows_ + (size_t) k * g_.n_embd
+                       : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
++#ifdef BASALT_T166
++    if (!t166::run.choose(rp.p, K, ex_rows_, err)) return false;
++    const bool overlap_ok = t166::serial(
++        [&] {
++            if (!overlap_fn_) return true;
++            auto fn = overlap_fn_;
++            void* ctx = overlap_ctx_;
++            overlap_fn_ = nullptr;
++            overlap_ctx_ = nullptr;
++            return fn(ctx);
++        },
++        [&] { join.now(); },
++        [&] {
++            if (reading) {
++                if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
++            }
++            return tier_->await_reads(err);
++        },
++        [&] {
++            const bool launch = cudaGetLastError() == cudaSuccess;
++            const bool drained = cudaDeviceSynchronize() == cudaSuccess;
++            return launch && drained && !tier_->tier_failed();
++        },
++        [&] { weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out); },
++        [&] {
++            if (cpu || reading) tier_->promote(tl, lk);
++            tier_->mark_gap(st);
++            if (!tier_->tier_failed()) tier_->pump(-1, 3);
++        });
++    if (!overlap_ok) return t166::run.reject(err);
++#else
+     if (p2p_join) {
+         kernels::wait_word(d_peer_join_, peer_seq, stream);
+     } else if (cpu || reading || on_peer) {
+@@ -642,6 +734,7 @@
+     jw.raise();
+     tier_->mark_gap(st);
+     tier_->pump(-1, 3);
++#endif
+     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
+     sc_->ids_read = false;
+     return overlap_ok;
+--- a/src/models/deepseek41/session.cpp
++++ b/src/models/deepseek41/session.cpp
+@@ -1,17 +1,48 @@
+ // src/models/deepseek41/session.cpp - Session construction, card setup, the drafter, the split hand-offs and the carried feature slots.
+ #include "basalt/core/card_link.hpp"
+ #include "models/deepseek41/session_internal.hpp"
++#ifdef BASALT_T166
++#include "binding.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+ Session::~Session() {
++#ifdef BASALT_T166
++    // No claim of completion on an uninitialized, poisoned or undrained run.
++    bool drained = stream_ != nullptr && op_[0] != nullptr;
++    if (drained) {
++        std::string why;
++        auto& tier = m_.shared_tier(0).tier;
++        if (!tier) drained = false;
++        else {
++            tier->finish_cpu();
++            if (!tier->await_reads(why) || tier->tier_failed()) drained = false;
++            tier->settle();
++            if (tier->tier_failed()) drained = false;
++        }
++        for (auto& reads : eread_) for (auto& ticket : reads) if (ticket.id) {
++            if (!m_.engram_reader().collect(ticket, why)) drained = false;
++            ticket = {};
++        }
++        if (cudaDeviceSynchronize() != cudaSuccess) drained = false;
++        if (cudaGetLastError() != cudaSuccess) drained = false;
++    }
++#endif
+     for (int c = 0; c < nc_; ++c) {
+         set_card(c);
+         if (drafter_ && c == drafter_card_ && stream_) drafter_->after_staging(stream_);
++#ifdef BASALT_T166
++        if (stream_ && cudaStreamSynchronize(stream_) != cudaSuccess) drained = false;
++        if (mix_st_ && cudaStreamSynchronize(mix_st_) != cudaSuccess) drained = false;
++        if (eng_st_ && cudaStreamSynchronize(eng_st_) != cudaSuccess) drained = false;
++        if (row_st_ && cudaStreamSynchronize(row_st_) != cudaSuccess) drained = false;
++#else
+         if (stream_) cudaStreamSynchronize(stream_);
+         if (mix_st_) cudaStreamSynchronize(mix_st_);
+         if (eng_st_) cudaStreamSynchronize(eng_st_);
+         if (row_st_) cudaStreamSynchronize(row_st_);
++#endif
+     }
+     set_card(0);
+     for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
+@@ -33,6 +64,10 @@
+     if (h_next_) cudaFreeHost(h_next_);
+     if (h_emb_) cudaFreeHost(h_emb_);
+     if (h_drawn_) cudaFreeHost(h_drawn_);
++#ifdef BASALT_T166
++    if (cudaGetLastError() != cudaSuccess) drained = false;
++    if (!t166::run.finalize(drained)) std::fputs("T166: no successful final drain\n", stderr);
++#endif
+ }
+ 
+ // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
+@@ -64,6 +99,27 @@
+ }
+ 
+ bool Session::init(std::string& err) {
++#ifdef BASALT_T166
++    const auto& pack = m_.pack();
++    if (m_.tiers().draft || max_window() != 1 || !m_.single_gpu() || m_.sessions() != 1 || m_.batch_rows() != t158::TMax || m_.adapters() ||
++        !m_.diag_dump().empty() || m_.tiers().route.tail_skip || m_.tiers().route.prior != 0 ||
++        g_.n_layers != t158::Layers || g_.n_embd != t158::D || g_.n_ff_exp != 2304 || g_.n_used != t158::K ||
++        g_.n_expert != t158::Experts || g_.n_shared != 1 || pack.experts.size() != t158::Layers ||
++        g_.clamp_exp.size() != t158::Layers) {
++        err = "T166: requires solo unadapted ISTA geometry";
++        return false;
++    }
++    for (const auto& e : pack.experts) if (e.has_per_expert()) {
++        err = "T166: v8 unsupported";
++        return false;
++    }
++    if (!t166::bind(pack, err)) return false;
++    for (const auto& key : t166::run.keys().keys) {
++        const auto& e = pack.experts[key.first];
++        if (e.gu_type != 19 || e.d_type != 19 || e.blob_bytes != 6912000 || g_.clamp_exp[key.first] != 10.f)
++            return t166::run.reject(err);
++    }
++#endif
+     nc_ = m_.cards() > 1 ? 2 : 1;
+     split_ = nc_ > 1;
+     xcut_ = m_.split_at();
+--- a/src/models/deepseek41/session_batch.cpp
++++ b/src/models/deepseek41/session_batch.cpp
+@@ -5,6 +5,9 @@
+ 
+ // a decode window with tensor dumps runs in turn
+ bool Session::batch_ready() const {
++#ifdef BASALT_T166
++    return false;
++#endif
+     std::string e;
+     if (!dump_dir_.empty()) return false;
+     for (int c = 0; c < nc_; ++c) {
+@@ -17,6 +20,9 @@
+ // What step() does before the layers, on this session's stream: the draw, the drafter's rows of the last window, the
+ // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
+ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
++#ifdef BASALT_T166
++    err = "T166: batch disabled"; return false;
++#endif
+     const int T = r.n_tokens;
+     if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
+         err = "a batch window of " + std::to_string(T) + " rows without row picks";
+--- a/src/models/deepseek41/session_decode.cpp
++++ b/src/models/deepseek41/session_decode.cpp
+@@ -1,5 +1,8 @@
+ // src/models/deepseek41/session_decode.cpp - Session drafting and decode windows, row resampling, logprobs, device bias and mask, and the draw prepare.
+ #include "models/deepseek41/session_internal.hpp"
++#ifdef BASALT_T166
++#include "serial.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -125,6 +128,20 @@
+ }
+ 
+ model::Result Session::decode_window(const model::DecodeRequest& r) {
++#ifdef BASALT_T166
++    if (!t166::run.ready() || !t166::single(r)) {
++        t166::run.poison();
++        return {model::Status::Error, "T166: invalid target window"};
++    }
++#endif
++#ifdef BASALT_T166
++    std::string why;
++    in_prompt_ = false;
++    if (!prepare_draw(r, why) || !step(r.tokens, 1, r.pos, true, r.next_token, nullptr, why)) {
++        t166::run.poison(); return {model::Status::Error, why};
++    }
++    return {};
++#endif
+     LossyWindow lossy(*this);
+     in_prompt_ = false;
+     if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
+@@ -181,6 +198,9 @@
+ }
+ 
+ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
++#ifdef BASALT_T166
++    t166::run.poison(); return {model::Status::Error, "T166: logits and redraw disabled"};
++#endif
+     ToCard hc(*this, head_);   // the logits and draws live with the head card
+     std::string e;
+     if (!ensure_exact_head(e)) return {model::Status::Error, e};
+@@ -196,6 +216,9 @@
+ }
+ 
+ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
++#ifdef BASALT_T166
++    t166::run.poison(); return {model::Status::Error, "T166: logits and redraw disabled"};
++#endif
+     if (n <= 0 || row0 < 0 || row0 + n > kMaxWindow) return {model::Status::Error, "row_logprobs: rows out of range"};
+     ToCard hc(*this, head_);   // the head rows stand with the head card
+     std::string e;
+@@ -211,6 +234,9 @@
+ }
+ 
+ model::Result Session::copy_logits(int row, float* out) {
++#ifdef BASALT_T166
++    t166::run.poison(); return {model::Status::Error, "T166: logits and redraw disabled"};
++#endif
+     ToCard hc(*this, head_);
+     std::string e;
+     if (!ensure_exact_head(e)) return {model::Status::Error, e};
+--- a/src/models/deepseek41/session_prompt.cpp
++++ b/src/models/deepseek41/session_prompt.cpp
+@@ -1,14 +1,27 @@
+ // src/models/deepseek41/session_prompt.cpp - Session prompt prefill: chunks, images, embeddings, the prompt path open and close, and the feature taps.
+ #include "models/deepseek41/session_internal.hpp"
++#ifdef BASALT_T166
++#include "serial.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
++#ifdef BASALT_T166
++    if (!t166::run.ready() || prefill_ || !hist_.empty() || !t166::whole(r))
++        { t166::run.poison(); return {model::Status::Error, "T166: requires complete solo text prompt"}; }
++#endif
+     if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+     sync_rewind(r.pos);
+     settle_tier();
+     {
+         std::string fe;
++#ifdef BASALT_T166
++        auto& tier = m_.shared_tier(0).tier;
++        if (!tier || !tier->serial_ram() || cudaDeviceSynchronize() != cudaSuccess || cudaGetLastError() != cudaSuccess) {
++            t166::run.poison(); return {model::Status::Error, "T166: initial tier drain failed"};
++        }
++#endif
+         if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
+     }
+     if (!in_prompt_ || r.pos == 0) {
+@@ -16,6 +29,20 @@
+         reopen_plan_ = 0;
+     }
+     in_prompt_ = r.more;
++#ifdef BASALT_T166
++    // No bulk MMQ/ahead fork. Process even rows that could have been skipped.
++    {
++        std::string e;
++        if (!ensure_positions(r.pos + r.n_tokens, e) ||
++            !step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, e) ||
++            (int64_t) hist_.size() != r.n_tokens || kv_valid_ != r.n_tokens) {
++            t166::run.poison();
++            in_prompt_ = false;
++            return {model::Status::Error, e};
++        }
++        return {};
++    }
++#endif
+     if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
+         std::string err;
+         const int batched = r.n_tokens;
+@@ -219,6 +246,9 @@
+ 
+ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                           const model::PrefillCallbacks& callbacks) {
++#ifdef BASALT_T166
++    t166::run.poison(); return {model::Status::Error, "T166: embeddings disabled"};
++#endif
+     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+     sync_rewind(pos);
+     settle_tier();
+--- a/src/models/deepseek41/session_state.cpp
++++ b/src/models/deepseek41/session_state.cpp
+@@ -4,6 +4,9 @@
+ namespace basalt::models::deepseek41 {
+ 
+ model::Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
++#ifdef BASALT_T166
++    return {model::Status::Error, "T166: external session state disabled"};
++#endif
+     if (!ops_) return {model::Status::NotImplemented, "no state yet"};
+     if (save) {
+         if (!prefillp::may_save(pos, whole_from_)) return {model::Status::Error, kSkippedRows};
+@@ -20,6 +23,9 @@
+ }
+ 
+ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
++#ifdef BASALT_T166
++    return {model::Status::Error, "T166: external session state disabled"};
++#endif
+     if (!ops_) return {model::Status::Error, "no state yet"};
+     if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
+     for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
+@@ -119,6 +125,9 @@
+ }
+ 
+ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
++#ifdef BASALT_T166
++    return {model::Status::Error, "T166: external session state disabled"};
++#endif
+     if (!ops_) return {model::Status::Error, "no state yet"};
+     std::string e;
+     std::vector<core::ConversationKv> part;
+@@ -132,6 +141,9 @@
+ 
+ // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
+ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
++#ifdef BASALT_T166
++    return {model::Status::Error, "T166: external session state disabled"};
++#endif
+     if (!ops_) return {model::Status::Error, "no state yet"};
+     std::string e;
+     if (!ensure_positions(positions, e)) return {model::Status::Error, e};
+@@ -149,6 +161,9 @@
+ }
+ 
+ bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
++#ifdef BASALT_T166
++    return false;
++#endif
+     const auto* src = dynamic_cast<const Session*>(&from);
+     if (!src || src == this || &src->m_ != &m_ || !copies_cells() || !ops_ || !src->ops_ ||
+         positions <= 0 || positions > src->kv_valid_)
+@@ -159,6 +174,9 @@
+ }
+ 
+ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
++#ifdef BASALT_T166
++    return {model::Status::Error, "T166: external session state disabled"};
++#endif
+     if (!can_copy_cells_from(from, positions))
+         return {model::Status::Error, "deepseek41: invalid source for slot checkpoint"};
+     const auto& src = static_cast<const Session&>(from);
+@@ -184,6 +202,9 @@
+ }
+ 
+ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
++#ifdef BASALT_T166
++    return {model::Status::Error, "T166: external session state disabled"};
++#endif
+     if (prefill_) prefill_->cancel_ahead();
+     hist_.assign(tokens, tokens + n);
+     return {};
+--- a/src/models/deepseek41/session_step.cpp
++++ b/src/models/deepseek41/session_step.cpp
+@@ -1,5 +1,8 @@
+ // src/models/deepseek41/session_step.cpp - Session single-token stepping: the Engram rows, head and tail enqueue, graph run, step and rewind.
+ #include "models/deepseek41/session_internal.hpp"
++#ifdef BASALT_T166
++#include "serial.hpp"
++#endif
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -234,7 +237,29 @@
+ 
+ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err) {
+     err_.clear();
++#ifdef BASALT_T166
++    if (logits_out || !op_[0] || !op_[0]->graph_capable() || !dump_dir_.empty()) return t166::run.reject(err);
++    if (!t166::run.begin(pos, T, !want_out, err)) return false;
++#endif
+     bool ok = flush_features(pos, err_) && step_impl(tokens, T, pos, want_out, next, logits_out);
++#ifdef BASALT_T166
++    // Drain even on a failed lookup, dispatch or overlap callback. CpuJoin
++    // has already unwound before this point. FileReads::wait is idempotent.
++    auto& tier = m_.shared_tier(0).tier;
++    if (!tier) ok = false;
++    else {
++        tier->finish_cpu();
++        if (!tier->await_reads(err_) || tier->tier_failed()) ok = false;
++    }
++    for (auto& reads : eread_) for (auto& ticket : reads) if (ticket.id) {
++        if (!m_.engram_reader().collect(ticket, err_)) ok = false;
++        ticket = {};
++    }
++    if (cudaDeviceSynchronize() != cudaSuccess) ok = false;
++    if (cudaGetLastError() != cudaSuccess) ok = false;
++    if (kv_valid_ != pos + T || (int64_t) hist_.size() != pos + T) ok = false;
++    ok = t166::run.finish(ok, err_);
++#endif
+     if (ok && drafter_) {
+         feat_pos0_ = pos;
+         feat_n_ = T;
+--- a/include/basalt/core/expert_tier.hpp
++++ b/include/basalt/core/expert_tier.hpp
+@@ -429,6 +429,12 @@
+     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
+     bool tier_failed() const { return tier_failed_; }
+     bool reads_open() const { return reads_.is_open(); }
++#ifdef BASALT_T166
++    bool serial_ram() const {
++        return !tier_failed_ && !direct_vram_ssd_ && peers_.empty() && !route_lossy() &&
++               !s_.diag_tier_frozen && reads_.is_open();
++    }
++#endif
+     bool peer_compact() const { return peer_compact_; }
+     /// The first second card's share of a prompt chunk's experts; null without a second card.
+     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
+--- a/src/core/expert_tier_lookup.cpp
++++ b/src/core/expert_tier_lookup.cpp
+@@ -72,7 +72,11 @@
+             continue;
+         }
+         if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
++#ifdef BASALT_T166
++            { tier_failed_ = true; basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce)); }
++#else
+             basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
++#endif
+         apply(p);
+     }
+     pending_.resize(keep);
+@@ -96,7 +100,11 @@
+     issue(-1, kAllPieces);
+     for (const Pending& p : pending_) {
+         if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
++#ifdef BASALT_T166
++            { tier_failed_ = true; basalt::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce)); }
++#else
+             basalt::log::error(s_.area.c_str(), "tier land_all layer %d sync: %s", p.layer, cudaGetErrorString(ce));
++#endif
+         apply(p);
+     }
+     pending_.clear();
+@@ -117,13 +125,21 @@
+     }
+     drain_direct_pending();
+     std::string err;
++#ifdef BASALT_T166
++    if (!await_reads(err)) tier_failed_ = true;
++#else
+     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
++#endif
+     wait_stage_all();
+     land_all();
+     for (const auto& [name, st] : std::array<std::pair<const char*, cudaStream_t>, 3>{
+              {{"copy", copy_stream_}, {"out", out_stream_}, {"fetch", fetch_stream_}}}) {
+         if (const cudaError_t ce = cudaStreamSynchronize(st); ce != cudaSuccess)
++#ifdef BASALT_T166
++            { tier_failed_ = true; basalt::log::error(s_.area.c_str(), "tier settle %s sync: %s", name, cudaGetErrorString(ce)); }
++#else
+             basalt::log::error(s_.area.c_str(), "tier settle %s sync: %s", name, cudaGetErrorString(ce));
++#endif
+     }
+ }
+ 
+@@ -671,6 +687,9 @@
+     bool left = !queue_.empty();
+     for (const PeerMove& m : peer_moves_) left = left || m.in_off < m.in_bytes;
+     gap_marked_ = left && cudaEventRecord(gap_ev_, main) == cudaSuccess;
++#ifdef BASALT_T166
++    if (left && !gap_marked_) tier_failed_ = true;
++#endif
+ }
+ 
+ void ExpertTier::issue_peer(int layer, int pieces) {

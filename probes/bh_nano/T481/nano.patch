@@ -1,0 +1,324 @@
+--- a/Makefile
++++ b/Makefile
+@@ -1,5 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
+-SFPI_BIN ?= /home/ttuser/sfpi-8.2.0/compiler/bin
++SFPI_BIN ?= $(HOME)/ResourceVol/repos/FROM-GITHUB/tenstorrent/.venv/lib/python3.12/site-packages/ttnn/runtime/sfpi/compiler/bin
+ RISCV_GXX := $(SFPI_BIN)/riscv-tt-elf-g++
+ RISCV_OBJCOPY := $(SFPI_BIN)/riscv-tt-elf-objcopy
+ RISCV_OBJDUMP := $(SFPI_BIN)/riscv-tt-elf-objdump
+@@ -14,7 +14,17 @@
+               -mcpu=tt-bh -march=rv32imf_zba_zbb_zicsr_zifencei_xtttensixbh_xttzbkb -mabi=ilp32f -fcallgraph-info=su,da \
+               -Isrc -Ibuild
+ 
+-.PHONY: all clean check test
++.PHONY: all clean check test firmware
++
++firmware: build/brisc_bh_gsq.inc check
++
++.PHONY: nano-test
++nano-test: firmware
++	g++ -std=c++20 -Wall -Wextra -Werror -O2 -Isrc tests/nano_cpu.cpp -o build/nano_cpu
++	./build/nano_cpu
++	python3 tests/nano_sfpu.py
++	readelf -SW build/brisc_bh_gsq.elf | grep -E '\.(text|bss|once) '
++	sha256sum build/brisc_bh_gsq.bin
+ 
+ all: build/bh-gsq build/test-bh-gsq
+ 
+@@ -24,7 +34,7 @@
+ build/bh_gsq_sfpu.inc: src/bh_gsq_kernels.sfpu tools/sfpu.py | build
+ 	python3 tools/sfpu.py src/bh_gsq_kernels.sfpu -o $@
+ 
+-build/brisc_bh_gsq.elf: src/bh_gsq_entry.S src/brisc_bh_gsq.cpp src/bh_gsq.ld src/bh_gsq_abi.h build/bh_gsq_sfpu.inc | build
++build/brisc_bh_gsq.elf: src/bh_gsq_entry.S src/brisc_bh_gsq.cpp src/nano_brisc.inc src/nano_validate.h src/bh_gsq.ld src/bh_gsq_abi.h build/bh_gsq_sfpu.inc | build
+ 	$(RISCV_GXX) $(SFPI_FLAGS) -nostdlib -Wl,-T,src/bh_gsq.ld -Wl,--no-warn-rwx-segments \
+ 		-o $@ src/bh_gsq_entry.S src/brisc_bh_gsq.cpp
+ 
+@@ -40,7 +50,7 @@
+ build/test-bh-gsq: tests/test_bh_gsq.cpp src/bh_gsq_quant.cpp src/bh_gsq_abi.h src/bh_gsq_quant.h | build
+ 	$(HOST_CXX) $(HOST_FLAGS) -o $@ tests/test_bh_gsq.cpp src/bh_gsq_quant.cpp
+ 
+-check: build/brisc_bh_gsq.elf
++check: build/brisc_bh_gsq.bin
+ 	@echo "=== ELF size & forbidden FP instruction audit (zero fdiv.s/fsqrt.s/fcvt.w.s.*rtz) ==="
+ 	size build/brisc_bh_gsq.elf || ls -lh build/brisc_bh_gsq.bin
+ 	@! $(RISCV_OBJDUMP) -d build/brisc_bh_gsq.elf | grep -E '\b(fdiv\.s|fsqrt\.s|fcvt\.w\.s.*rtz)\b'
+--- a/src/bh_gsq_abi.h
++++ b/src/bh_gsq_abi.h
+@@ -192,6 +192,14 @@
+ #define BH_CMD_INDEX_TOPK       10u // M9a fused 120-tile ReLU(Q*K^T)*W + exact 2-pass radix Top-K on GDDR6 keys
+ #define BH_CMD_STREAM_WO_CHAIN  11u // M9c fused on-chip 2x wo_a -> pack_km -> K-sharded wo_b streaming chain
+ 
++#define BH_CMD_NANO             13u // 12 reserved for lab loopback
++#define BH_SLAVE_OP_NANO        0x80000009u
++#define BH_NANO_MAX_TOKENS      8u
++#define BH_NANO_MAX_EXPERTS     80u
++#define BH_NANO_SLOT_BYTES      442368u
++#define BH_NANO_BASE            0x20000000u
++#define BH_NANO_SLOTS           7168u
++
+ // Slave broadcast trigger opcodes encoded in BH_SLAVE_RUN_ADDR high bits (normal run_idx < 2048)
+ #define BH_SLAVE_OP_RUN_FAST     0u
+ #define BH_SLAVE_OP_MOE_LAYER    0x80000001u
+@@ -289,6 +297,19 @@
+ };
+ static_assert(sizeof(BhGsqRun) == 32u, "BhGsqRun must be 32 bytes");
+ 
++// Tile t owns 2 or 3 contiguous W1 strips followed logically by 0 or 1 W2.
++static inline constexpr BhGsqRun bh_nano_run(uint32_t t, uint32_t which, uint32_t dram_coord) {
++    const uint32_t i = t / 8u;
++    constexpr uint32_t fmt = BH_FMT_BFP4 | (2u << 8);
++    if (which == 0u) {
++        return {BH_NANO_BASE + (2u*i + (i < 2u ? i : 2u))*6912u,
++                dram_coord, 768u, t < 16u ? 3u : 2u, fmt, 0u,
++                16u*(2u*t + (t < 16u ? t : 16u)), 0u};
++    }
++    return {BH_NANO_BASE + 221184u + (t < 48u ? i*36864u : 0u),
++            dram_coord, 4096u, t < 48u ? 1u : 0u, fmt, 0u, t < 48u ? 16u*t : 0u, 0u};
++}
++
+ struct BhGsqCodebook {
+     float centroids[BH_IQ3_LEVELS]; // 8 non-uniform GSQ levels (ascending), 32 bytes
+ };
+@@ -411,7 +432,7 @@
+ static_assert(sizeof(BhStreamDenseDesc) == 64u, "BhStreamDenseDesc must be 64 bytes");
+ 
+ // M9a: BH_CMD_INDEX_TOPK constants, pair output, and 64-byte descriptor
+-#define BH_HAS_INDEX_TOPK       1
++#define BH_HAS_INDEX_TOPK       0 // Nano overlay replaces M9a indexer
+ #define BH_IDX_WAVE_Q           32u       // Max queries per wave (<= 32; 2 queries = 64 rows per Dst pass)
+ #define BH_IDX_HEADS            32u       // DeepSeek-V4.1 indexer head count
+ #define BH_IDX_HD               128u      // DeepSeek-V4.1 indexer head dim
+--- a/src/bh_gsq_device.cpp
++++ b/src/bh_gsq_device.cpp
+@@ -7,6 +7,9 @@
+ #pragma GCC diagnostic push
+ #pragma GCC diagnostic ignored "-Wpedantic"
+ #include "ioctl.h"
++#include "serial9.hpp"
++#include "../../../T482/nano_device.hpp"
++#include "../../../T482/nano_plan.hpp"
+ #pragma GCC diagnostic pop
+ 
+ #include <algorithm>
+@@ -53,6 +56,14 @@
+ 
+ struct BlackholeDevice::Impl {
+     bool active = false;
++    bool nano_ready = false;
++    bool nano_attempted = false; // never restart a failed DMA session
++    ~Impl() {
++        if (dma_buf) ::munmap(dma_buf, dma_size);
++        if (map0) ::munmap(map0, size0);
++        if (map4) ::munmap(map4, size4);
++        if (fd >= 0) ::close(fd);
++    }
+     uint32_t fast_seq = 0u;
+     uint8_t *dma_buf = nullptr;
+     uint64_t dma_noc_addr = 0ull;
+@@ -136,17 +147,7 @@
+ };
+ 
+ BlackholeDevice::BlackholeDevice(uint32_t device_id, bool dma_enabled) : id_(device_id), impl_(std::make_unique<Impl>()) {
+-    const std::string path = "/dev/tenstorrent/" + std::to_string(device_id);
+-    impl_->fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_EXCL | O_NONBLOCK | O_NOFOLLOW);
+-    if (impl_->fd < 0) {
+-        throw std::runtime_error("Cannot open " + path);
+-    }
+-
+-    tenstorrent_get_device_info info{};
+-    info.in.output_size_bytes = sizeof(info.out);
+-    if (::ioctl(impl_->fd, TENSTORRENT_IOCTL_GET_DEVICE_INFO, &info) != 0 || info.out.device_id != 0xb140) {
+-        throw std::runtime_error("Device " + path + " is not Blackhole (0xb140)");
+-    }
++    impl_->fd = p150_serial::open_slot(device_id);
+ 
+     tenstorrent_power_state pwr{};
+     pwr.argsz = sizeof(pwr);
+@@ -184,7 +185,7 @@
+         }
+     }
+     if (!impl_->map0 || !impl_->map4 || impl_->size0 < (512ull<<20) || impl_->size4 < BH_DRAM_CHANNELS * kBar4WindowBytes) {
+-        throw std::runtime_error("Missing BAR0/BAR4 mappings on " + path);
++        throw std::runtime_error("Missing BAR0/BAR4 mappings on slot " + std::to_string(device_id));
+     }
+ 
+     // Configure 8 x 4 GiB BAR4 TLBs for the 8 GDDR6 channels
+@@ -254,21 +255,23 @@
+ }
+ 
+ BlackholeDevice::~BlackholeDevice() {
+-    if (impl_) {
+-        if (impl_->active) park();
+-        if (impl_->dma_buf) ::munmap(impl_->dma_buf, impl_->dma_size);
+-        if (impl_->map0) ::munmap(impl_->map0, impl_->size0);
+-        if (impl_->map4) ::munmap(impl_->map4, impl_->size4);
+-        if (impl_->fd >= 0) ::close(impl_->fd);
+-    }
++    if (impl_ && impl_->active) park();
+ }
+ 
+ void BlackholeDevice::write_dram(uint32_t channel, uint64_t offset, const void *src, size_t bytes) {
+-    if (channel >= BH_DRAM_CHANNELS || offset + bytes > BH_DRAM_CHANNEL_BYTES) {
+-        throw std::runtime_error("DRAM write out of bounds");
+-    }
++    nano::detail::check_upload(channel, offset, src, bytes);
+     std::memcpy(impl_->map4 + uint64_t(channel) * kBar4WindowBytes + offset, src, bytes);
+     fence_after_mmio_write();
++    if (std::getenv("BH_VERIFY")) {
++        for (size_t i : {size_t(0), bytes/2, bytes-4}) {
++            tenstorrent_noc_read r{};
++            r.argsz=sizeof(r); r.x=kDramX[channel]; r.y=kDramY[channel]; r.width=4; r.addr=offset+i;
++            uint32_t word;
++            std::memcpy(&word,static_cast<const uint8_t*>(src)+i,4);
++            if (::ioctl(impl_->fd,TENSTORRENT_IOCTL_NOC_READ,&r)!=0 || r.value!=word)
++                throw std::runtime_error("BH BAR4 readback");
++        }
++    }
+ }
+ 
+ void BlackholeDevice::write_tile_l1(size_t tile_idx, uint32_t l1_addr, const void *src, size_t bytes) {
+@@ -441,6 +444,7 @@
+         impl_->write_reg(coords_[t], kSoftResetAddr, kAllRiscvReset);
+     }
+     impl_->active = false;
++    impl_->nano_ready = false;
+ }
+ 
+ void BlackholeDevice::check_workers() {
+@@ -3188,3 +3192,5 @@
+ }
+ 
+ } // namespace bh_gsq
++
++#include "../../../T482/nano_driver.inc"
+--- a/src/bh_gsq_device.h
++++ b/src/bh_gsq_device.h
+@@ -10,6 +10,8 @@
+ #include <string>
+ #include <vector>
+ 
++namespace nano { struct Driver; }
++
+ namespace bh_gsq {
+ 
+ struct DeviceBenchResult {
+@@ -166,6 +168,7 @@
+     void check_workers();
+ 
+ private:
++    friend struct nano::Driver;
+     struct Impl;
+     uint32_t id_ = 0;
+     std::unique_ptr<Impl> impl_;
+--- a/src/bh_gsq_kernels.sfpu
++++ b/src/bh_gsq_kernels.sfpu
+@@ -61,6 +61,25 @@
+         r = sfpmul(e, r)
+     return r
+ 
++# Nano: tanh(max(x,0)/16) = (1-e)/(1+e), e = exp(-max(x,0)/8).
++# Use numerator explicitly to preserve exact zero for inactive lanes.
++@sfpu_helper()
++def nano_relu2(x):
++    x = sfpmax(x, ZERO)
++    e = exp_negative(sfpmul(x, sfploadi(0xBE000000)))
++    d = sfpadd(e, sfploadi(0x3F800000))
++    r = sfprecip(d)
++    c = sfpmad(d, r, sfploadi(0x40000000), negate_product=True)
++    r = sfpmul(r, c)
++    n = sfpadd(sfploadi(0x3F800000), e, negate_b=True)
++    y = sfpmul(sfpmul(n, r), sfploadi(0x41800000))
++    return sfpmul(y, y)
++
++@sfpu(constants={13: 0x3FB8AA3B, 14: 0x3F317218})
++def sfpu_nano_body():
++    sfpstore(nano_relu2(sfpload(0)), 0)
++    sfpstore(nano_relu2(sfpload(2)), 2, addrmod=1)
++
+ # Unclamped SwiGLU on 64 FP32 elements (4 Dst rows): gate at rows 0..3, up at rows 64..67.
+ # Writes silu(gate) * up back to Dst rows 0..3 and advances Dst RWC by 4 rows (AddrMod 1).
+ @sfpu(constants={13: 0x3FB8AA3B, 14: 0x3F317218})
+--- a/src/brisc_bh_gsq.cpp
++++ b/src/brisc_bh_gsq.cpp
+@@ -3117,6 +3117,7 @@
+ }
+ 
+ // Silicon-verified Blackhole hardware SFPU SwiGLU core (call sfpu_swiglu_restore_mvmul_state() once after batch!).
++template<bool nano = false>
+ [[gnu::noinline]] static void sfpu_swiglu_vec_bf16_core(uint32_t gate_l1, uint32_t up_l1, uint32_t out_bf16_l1,
+                                                         uint32_t count, uint32_t swiglu_lim_bits) {
+     if (swiglu_lim_bits != 0u && swiglu_lim_bits != g_sfpu_swiglu_lim_bits) {
+@@ -3151,6 +3152,11 @@
+         TTI(unpacr({}));
+         TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
+ 
++        if constexpr (nano) {
++            // Single projection: no up/gate split, no read of the second Dst half.
++            TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 4u);
++            for (uint32_t row = 0u; row < chunk_rows; row += 4u) sfpu_nano_body();
++        } else {
+         // Unpack up FP32 -> Dst rows [64, 64 + chunk_rows)
+         wait_tensix(WAIT_UNPACK0);
+         TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
+@@ -3173,6 +3179,7 @@
+                 sfpu_swiglu_body();
+             }
+         }
++        }
+         TTI_STALLWAIT(STALL_PACK, WAIT_SFPU);
+ 
+         // Pack Dst rows [0, chunk_rows) to L1 as contiguous BF16 (hardware FP32->BF16 rounding)
+@@ -7303,7 +7310,7 @@
+ }
+ 
+ // M9a: BH_CMD_INDEX_TOPK — Tile 0 master.
+-[[gnu::noinline]] static void exec_index_topk_master(uint32_t seq, uint32_t n_tiles) {
++[[maybe_unused, gnu::noinline]] static void exec_index_topk_master(uint32_t seq, uint32_t n_tiles) {
+     const uint64_t t_all0 = wall_clock64();
+     uint64_t cy_in = 0ull, cy_comp = 0ull, cy_hist = 0ull, cy_cnt = 0ull, cy_emit = 0ull;
+     const uint32_t pcie_coord = PHYS_RD32(BH_HOST_PCIE_COORD_ADDR);
+@@ -7639,7 +7646,7 @@
+ }
+ 
+ // M9a: BH_CMD_INDEX_TOPK — slave tile worker.
+-[[gnu::noinline]] static void exec_index_topk_slave(uint32_t tile_idx, uint32_t n_tiles, uint32_t cmd_bytes,
++[[maybe_unused, gnu::noinline]] static void exec_index_topk_slave(uint32_t tile_idx, uint32_t n_tiles, uint32_t cmd_bytes,
+                                                     uint32_t seq) {
+     const uint32_t t0_noc1 = PHYS_RD32(BH_TILE0_NOC1_COORD_ADDR);
+     const bool use_noc1 = ((tile_idx & 1u) != 0u) && (t0_noc1 != 0u);
+@@ -8063,6 +8070,8 @@
+     send_done_slot_on(g_noc, g_coord, tile_idx, seq, last_dn);
+ }
+ 
++#include "nano_brisc.inc"
++
+ extern "C" void brisc_main() {
+     hw_init();
+     PHYS_WR32(BH_ERROR_ADDR, 0u);
+@@ -8108,8 +8117,11 @@
+                 exec_prefill_moe_master(go, n_tiles);
+             } else if (cmd == BH_CMD_STREAM_DENSE && tile_idx == 0u) {
+                 exec_stream_dense_master(go, n_tiles);
++            } else if (cmd == BH_CMD_NANO && tile_idx == 0u) {
++                exec_nano(0u, n_tiles, arg0, go);
+             } else if (cmd == BH_CMD_INDEX_TOPK && tile_idx == 0u) {
+-                exec_index_topk_master(go, n_tiles);
++                // Reclaim indexer's overlay for Nano instead of growing into .once.
++                fail_stop(0xBAD48110u);
+             } else if (cmd == BH_CMD_STREAM_WO_CHAIN && tile_idx == 0u) {
+                 exec_stream_wo_chain_master(go, n_tiles);
+             } else if (cmd == BH_CMD_MATVEC_RUNS) {
+@@ -8158,8 +8170,10 @@
+                     exec_prefill_moe_slave(tile_idx, n_tiles, dram_delta, sseq);
+                 } else if (run_idx == BH_SLAVE_OP_STREAM_DENSE) {
+                     exec_stream_dense_slave(tile_idx, n_tiles, dram_delta, sseq);
++                } else if (run_idx == BH_SLAVE_OP_NANO) {
++                    exec_nano(tile_idx, n_tiles, dram_delta, sseq);
+                 } else if (run_idx == BH_SLAVE_OP_INDEX_TOPK) {
+-                    exec_index_topk_slave(tile_idx, n_tiles, dram_delta, sseq);
++                    fail_stop(0xBAD48110u);
+                 } else if (run_idx == BH_SLAVE_OP_WO_CHAIN) {
+                     exec_stream_wo_chain_slave(tile_idx, n_tiles, dram_delta, sseq);
+                 } else {

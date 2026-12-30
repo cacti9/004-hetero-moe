@@ -1,0 +1,138 @@
+--- a/src/models/deepseek41/prefill_ffn.cpp
++++ b/src/models/deepseek41/prefill_ffn.cpp
+@@ -1,6 +1,8 @@
+ // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
+ #include "models/deepseek41/prefill_ffn_internal.hpp"
+ #include "basalt/core/gpu_mem_info.hpp"
++#include "bh_peer.hpp"
++#include <exception>
+ 
+ namespace basalt::models::deepseek41 {
+ 
+@@ -223,7 +225,7 @@
+     if (!has_stq_) recent_.resize(tokens.size());
+ }
+ 
+-static bool stage_ok(cudaError_t rc, std::string& err) {
++bool PrefillFfnImpl::stage_ok(cudaError_t rc, std::string& err) {
+     if (rc == cudaSuccess) return true;
+     err = std::string("deepseek41: staging prompt experts: ") + cudaGetErrorString(rc);
+     return false;
+@@ -299,6 +301,58 @@
+     return true;
+ }
+ 
++// Both native paths call this after ID validation but before assigning rows. The tier
++// checks the bank/pack identity. Unsupported chunks and misses keep the stock plan.
++bool PrefillFfnImpl::route_bh(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
++                              std::vector<std::vector<int32_t>>& by, int32_t* map_h, const float*& extra,
++                              std::string& err) {
++    auto* bh = tier_ ? tier_->bh_peer() : nullptr;
++    if (!bh || il < 0 || il >= 20 || T <= 0 || T > 2048 || g_.n_used != 6 || g_.n_embd != 5120 ||
++        g_.n_expert != 384 || m_.cards() != 1 || tier_->peer() || has_share() || x == out || w == out) return true;
++    try {
++        std::vector<int32_t> selected((size_t) T * 6, -1);
++        int hits = 0;
++        for (int e = 0; e < g_.n_expert; ++e) {
++            if (!bh->owns(il, e)) continue;
++            for (int32_t p : by[(size_t) e]) {
++                selected[(size_t) p] = e;
++                ++hits;
++            }
++        }
++        if (!hits) return true;
++        // One host buffer for input, then result. Join before starting local work
++        // so no local failure can leave a job outstanding on the decode peer.
++        std::vector<float> xy((size_t) T * g_.n_embd), weights(selected.size());
++        const size_t bytes = xy.size() * sizeof(float);
++        if (!stage_ok(cudaStreamSynchronize(st), err) ||
++            !stage_ok(core::device_copy(xy.data(), x, bytes, cudaMemcpyDeviceToHost), err) ||
++            !stage_ok(core::device_copy(weights.data(), w, weights.size() * sizeof(float), cudaMemcpyDeviceToHost), err))
++            return false;
++        const int accepted = bh->start(il, T, xy.data(), selected.data(), weights.data(), true);
++        if (accepted > 0) bh->finish(xy.data());
++        if (accepted != hits) {
++            err = "deepseek41: BH prefill route count mismatch";
++            return false;
++        }
++        // k_wsum_tokens reads extra[t,i] before the same thread writes out[t,i].
++        // No other operation uses this output in between. Drain before freeing xy.
++        if (!stage_ok(cudaMemcpyAsync(out, xy.data(), bytes, cudaMemcpyHostToDevice, st), err) ||
++            !stage_ok(cudaStreamSynchronize(st), err)) return false;
++        extra = out;
++        for (size_t p = 0; p < selected.size(); ++p) {
++            if (selected[p] < 0) continue;
++            map_h[p] = -1;
++            by[(size_t) selected[p]].clear();
++        }
++        return true;
++    } catch (const std::exception& e) {
++        err = std::string("deepseek41: BH prefill: ") + e.what();
++    } catch (...) {
++        err = "deepseek41: unknown BH prefill failure";
++    }
++    return false;
++}
++
+ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
+             std::string& err) {
+     core::OnDevice here(device_);
+@@ -349,10 +403,11 @@
+         }
+         by[(size_t) h_ids_[e]].push_back(e);
+     }
++    Share share;
++    if (!route_bh(il, T, x, w, out, st, by, map_h, share.peer_acc, err)) return false;
+     std::vector<int> used;
+     for (int e = 0; e < g_.n_expert; ++e)
+         if (!by[(size_t) e].empty()) used.push_back(e);
+-    Share share;
+     if (tier_ && !plan_share(il, T, x, w, by, used, share, map_h, stream, err, input_ready)) return false;
+ 
+     const bool zero_copy = direct_weights(el, g_);
+--- a/src/models/deepseek41/prefill_ffn_internal.hpp
++++ b/src/models/deepseek41/prefill_ffn_internal.hpp
+@@ -194,6 +194,9 @@
+     void stop_prefetch();
+     void prefetch_loop(int nl);
+     // prefill_ffn.cpp
++    static bool stage_ok(cudaError_t rc, std::string& err);
++    bool route_bh(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
++                  std::vector<std::vector<int32_t>>& by, int32_t* map_h, const float*& extra, std::string& err);
+     bool stage_next(int il, std::string& err);
+     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
+ 
+--- a/src/models/deepseek41/prefill_ffn_ahead.cpp
++++ b/src/models/deepseek41/prefill_ffn_ahead.cpp
+@@ -515,6 +515,8 @@
+         }
+         by[(size_t) h_ids_[e]].push_back(e);
+     }
++    const float* peer_acc = nullptr;
++    if (!route_bh(il, T, x, w, out, st, by, map_h, peer_acc, err)) return false;
+     // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
+     // after them
+     const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];
+@@ -532,7 +534,6 @@
+     }
+     const std::vector<int> peer = peer_order(il - tier_lo_);
+     int64_t end = 0;
+-    const float* peer_acc = nullptr;
+     if (!peer.empty() &&
+         !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err, input_ready))
+         return false;
+@@ -570,10 +571,10 @@
+             q0 = q1;
+         }
+     }
+-    if (tok_n > 0) cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st);
+-    cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st);
+-    if (bnd_total > 0) cudaMemcpyAsync(bnd_all_, h_bnd_[buf], bnd_total * 4, cudaMemcpyHostToDevice, st);
+-    cudaEventRecord(h_done_[buf], st);
++    if ((tok_n > 0 && !stage_ok(cudaMemcpyAsync(tok_all_, tok_h, (size_t) tok_n * 4, cudaMemcpyHostToDevice, st), err)) ||
++        !stage_ok(cudaMemcpyAsync(map_, map_h, (size_t) T * K * 4, cudaMemcpyHostToDevice, st), err) ||
++        (bnd_total > 0 && !stage_ok(cudaMemcpyAsync(bnd_all_, h_bnd_[buf], bnd_total * 4, cudaMemcpyHostToDevice, st), err)) ||
++        !stage_ok(cudaEventRecord(h_done_[buf], st), err)) return false;
+ 
+     const bool zero_copy = direct_weights(el, g_);
+     if (tok_n > 0) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);

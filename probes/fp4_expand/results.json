@@ -1,0 +1,57 @@
+{
+  "synthetic": "pair and scale sweeps passed; 4 unsupported scale/span cases rejected",
+  "w1": {
+    "tiles": 11520,
+    "scale_hist_119_123": [
+      811,
+      277046,
+      90745,
+      38,
+      0
+    ],
+    "span_hist_0_3": [
+      269,
+      21956,
+      810,
+      5
+    ],
+    "positive_zero": 683175,
+    "negative_zero": 682545
+  },
+  "w3": {
+    "tiles": 11520,
+    "scale_hist_119_123": [
+      754,
+      279061,
+      88805,
+      20,
+      0
+    ],
+    "span_hist_0_3": [
+      272,
+      22015,
+      752,
+      1
+    ],
+    "positive_zero": 680949,
+    "negative_zero": 682537
+  },
+  "w2": {
+    "tiles": 11520,
+    "scale_hist_119_123": [
+      527,
+      278706,
+      89379,
+      27,
+      1
+    ],
+    "span_hist_0_3": [
+      276,
+      22222,
+      541,
+      1
+    ],
+    "positive_zero": 677943,
+    "negative_zero": 677282
+  }
+}

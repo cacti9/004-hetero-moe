@@ -1,0 +1,101 @@
+--- a/src/program/serve/decode_loop.hpp
++++ b/src/program/serve/decode_loop.hpp
+@@ -4,6 +4,9 @@
+ // adds drafted windows, prompt lookup and pipelined windows; without it every window holds one token.
+ #pragma once
+ 
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
+ #include "request.hpp"
+ #include "logprobs.hpp"
+ #include "reply_rows.hpp"
+@@ -14,10 +17,17 @@
+ 
+ template <class B>
+ Flow Request::decode_loop(B& b) {
++    const char* bh_env = std::getenv("BASALT_BH_ROUNDS");
++    const bool bh_on = bh_env && std::strcmp(bh_env, "1") == 0;
++    struct BhScope {
++        bool on; const void* id;
++        ~BhScope() { if (on) std::fprintf(stderr, "BH150R END req=%p\n", id); }
++    } bh_scope{bh_on, this};
+     using Host = basalt::core::DecodeHostTiming;
+     constexpr bool kSpec = B::kSpeculates;
+     mark_first_phase(FirstTokenTiming::Other);
+     if (const Flow flow = b.decode_begin(); flow != Flow::proceed) return flow;
++    if (bh_on) std::fprintf(stderr, "BH150R BEGIN req=%p batch_first=%d\n", (void*)this, (int)batch_first);
+     const bool ppl_forced = ppl != nullptr && req_ppl_force != 0;   // a fixed-text replay: draft as decode does, judge against the base
+     p = fold_p0;
+     x = (int32_t) ids[(size_t) fold_p0];
+@@ -307,6 +317,9 @@
+             if (!drafted && b.draft_fatal()) return Flow::error;
+         }
+         if (!after_ran) after_launch();
++        if (bh_on) std::fprintf(stderr, "BH150R WINDOW req=%p first=%d T=%d forced=%d accepted=%d emitted=%lld bonus=%d suffix=%d grammar=%d neural=%d\n",
++                                (void*)this, (int)first_win, T, e0, a, (long long)(produced_n - sent0), (int)(produced_n - sent0 > a - e0),
++                                (int)from_sfx, (int)from_grammar, n_neural);
+         b.window_timing(T, a, from_sfx || from_grammar, round0, tw0, tw1, tw2);
+         // the decode gap warnings: judge this window's gap since the last emit, and keep this slot's baselines
+         rec.slot = slot_b < 0 ? 0 : slot_b;   // a plain solo GEN has no slot: the ConsoleStats mapping
+--- a/src/program/serve/session_request.cpp
++++ b/src/program/serve/session_request.cpp
+@@ -35,6 +35,10 @@
+     if (n_draft_ > 0 && conf_[0] > 1.5f)
+         return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
+     const int T = rt_.policy->window(conf_.data(), n_draft_);
++    const char* bh_env = std::getenv("BASALT_BH_ROUNDS");
++    if (bh_env && std::strcmp(bh_env, "1") == 0)
++        std::fprintf(stderr, "BH150R POLICY req=%p drafts=%d picked=%d room=%lld\n", (void*)static_cast<Request*>(this),
++                     n_draft_, T, (long long)most_rows());
+     return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
+ }
+ 
+--- a/src/program/serve/slot_window.hpp
++++ b/src/program/serve/slot_window.hpp
+@@ -19,6 +19,8 @@
+     bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
+     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter
+     int match = 0;
++    // Diagnostic-only record of the last plan (slot_window_begin may be called more than once).
++    int bh_drafts = 0, bh_pick = 0, bh_most = 0, bh_mode = 0;
+     std::vector<int32_t> win, out, history;
+     float chance[basalt::spec::DraftPolicy::kMaxT] = {};
+     Clock::time_point round0, tw0, tw1;
+--- a/src/program/serve/slot_window.cpp
++++ b/src/program/serve/slot_window.cpp
+@@ -13,6 +13,7 @@
+ #include "basalt/protocol.hpp"
+ 
+ #include <cstdlib>
++#include <cstring>
+ #include <iterator>
+ 
+ namespace basalt::program::serve {
+@@ -49,7 +50,13 @@
+     const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
+     const int own = s.own_window(sl.dprob, sl.n_dr);
+     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
+-    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
++    const int bh_mode = is_tree ? 1 : w.cost_planned ? 2 : own > 0 ? 3 : w.confident ? 4 : 5;
++    const int bh_pick = is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr);
++    w.T = std::max(1, std::min(bh_pick, most));
++    w.bh_drafts = sl.n_dr;
++    w.bh_pick = bh_pick;
++    w.bh_most = most;
++    w.bh_mode = bh_mode;
+     w.from_sfx = false;
+     w.from_grammar = false;
+     w.n_neural = 0;
+@@ -314,6 +321,11 @@
+         w.kept = 1;
+     }
+     stats_window(b, T - 1, std::max(0, emit_a), emitted);
++    const char* bh_env = std::getenv("BASALT_BH_ROUNDS");
++    if (bh_env && std::strcmp(bh_env, "1") == 0)
++        std::fprintf(stderr, "BH150R BATCH slot=%d index=%lld pos=%lld T=%d accepted=%d emit_a=%d emitted=%d bonus=%d suffix=%d grammar=%d neural=%d offered=%d pick=%d most=%d mode=%d match=%d\n",
++                     b, (long long)sent0, (long long)(sl.p - emitted), T, a, emit_a, emitted, (int)(emitted > a),
++                     (int)w.from_sfx, (int)w.from_grammar, w.n_neural, w.bh_drafts, w.bh_pick, w.bh_most, w.bh_mode, w.match);
+     sl.n_dr = 0;
+     w.a = a;
+     w.line = line;

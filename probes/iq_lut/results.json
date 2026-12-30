@@ -1,0 +1,53 @@
+{
+  "synthetic": {
+    "octets": 2048,
+    "indices_by_header": 32768,
+    "vectors": 10,
+    "distinct_codes": [
+      81,
+      81
+    ]
+  },
+  "real": {
+    "source": {
+      "offset": 459276288,
+      "bytes": 6912000,
+      "sha256": "f1c58137cd7d577e5941808cc3e6d0180284758fa0ef990138328ab1fd8bb6b9",
+      "header_sha256": "07057654515adb6022dcbd9f1588b9ea8d44b17d320500a4184a711b7289ef4a",
+      "meta_sha256": "8a03640ef3154ea528e4b1989cc65c656bdb412124b511b5bd2a4d7108664dbf",
+      "layout_sha256": "3a8665835c385ae95cbb301ff0d3ca128a03b6a762126c52dd1e0e0f34ac2e0b"
+    },
+    "input_sha256": "71fd12f5dfb0a76563aa7a2b1878b2d8db253fa87ee329ccd5c9acbc5bf0cd70",
+    "stats": {
+      "gate": {
+        "exact_dots": 18432,
+        "mean_unique_n32": 24.38910590277778,
+        "distinct_range": [
+          15,
+          32
+        ],
+        "fp32_relative_l2": 1.2896196039946517e-06
+      },
+      "up": {
+        "exact_dots": 18432,
+        "mean_unique_n32": 24.39585503472222,
+        "distinct_range": [
+          14,
+          32
+        ],
+        "fp32_relative_l2": 1.327314294030657e-06
+      },
+      "down": {
+        "exact_dots": 40960,
+        "mean_unique_n32": 24.60935329861111,
+        "distinct_range": [
+          15,
+          32
+        ],
+        "changed_bf16_hidden": 28,
+        "same_hidden_relative_l2": 8.775746209721547e-07,
+        "fp32_relative_l2": 1.403107580699725e-05
+      }
+    }
+  }
+}

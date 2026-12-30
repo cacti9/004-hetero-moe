@@ -1,0 +1,294 @@
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -35,6 +35,11 @@
+ // where the section stands; a part built as a .cu of its own would load at its own first use, which can fall inside
+ // a decode window.
+ 
++#include "guard.hpp"
++namespace t161 {
++static thread_local State trace;
++Counts snapshot() { return trace.read(); }
++}
+ #include "iq_kernels_vecdot.cuh"
+ #include "iq_kernels_formats.cuh"
+ #include "iq_kernels_multi.cuh"
+@@ -229,13 +234,13 @@
+ #define MMVQ_CASE(T) case T: launch_mmvq<T>(W, rb, X, y, n_in, n_out, ncols, s); break;
+         MMVQ_FMTS(MMVQ_CASE)
+ #undef MMVQ_CASE
+-        default: basalt::log::error("basalt", "iq_mmvq: type %d is not supported", t); std::exit(1);
++        default: basalt::log::error("basalt", "iq_mmvq: type %d is not supported", t); throw std::runtime_error("T161 invalid kernel arguments");
+     }
+     check("iq_mmvq");
+ }
+ 
+ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
+-    if (n % 256 != 0 || !is_iq(t)) { basalt::log::error("basalt", "iq_dequant_f16: bad arguments"); std::exit(1); }
++    if (n % 256 != 0 || !is_iq(t)) { basalt::log::error("basalt", "iq_dequant_f16: bad arguments"); throw std::runtime_error("T161 invalid kernel arguments"); }
+     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, scale);
+     check("iq_dequant_f16");
+ }
+@@ -257,7 +262,7 @@
+ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
+                    float* out, void* stream, const void* hot, int64_t n_hot) {
+     if (n_tok <= 0) return;
+-    if (n_embd % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_embed_rows: bad arguments"); std::exit(1); }
++    if (n_embd % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_embed_rows: bad arguments"); throw std::runtime_error("T161 invalid kernel arguments"); }
+     if (hot == nullptr) n_hot = 0;
+     // a block a token: the grid is a token count (at most 2^31 - 1), not limited as a grid's y dimension is
+     embed_rows_kernel<<<(unsigned) n_tok, 128, 0, (cudaStream_t) stream>>>(
+@@ -266,7 +271,7 @@
+ }
+ 
+ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
+-    if (n % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_dequant_f32: bad arguments"); std::exit(1); }
++    if (n % 256 != 0 || !embed_type_supported(t)) { basalt::log::error("basalt", "iq_dequant_f32: bad arguments"); throw std::runtime_error("T161 invalid kernel arguments"); }
+     dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
+     check("iq_dequant_f32");
+ }
+@@ -275,7 +280,7 @@
+                        const float* scale, int up_type) {
+     if (up_type < 0) up_type = t;
+     // checked like the other entry points: an unknown type would leave `dst` unwritten, a wrong prompt and no error
+-    if (n_embd % 256 != 0 || !is_iq(t) || !is_iq(up_type)) { basalt::log::error("basalt", "iq_dequant_gu_f16: type %d / %d / %lld", t, up_type, (long long) n_embd); std::exit(1); }
++    if (n_embd % 256 != 0 || !is_iq(t) || !is_iq(up_type)) { basalt::log::error("basalt", "iq_dequant_gu_f16: type %d / %d / %lld", t, up_type, (long long) n_embd); throw std::runtime_error("T161 invalid kernel arguments"); }
+     const int64_t per_row = n_embd / 256;
+     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, up_type, gate, up, per_row,
+                                                                                            (__half*) dst, scale);
+@@ -490,9 +495,9 @@
+     if (cap_groups <= 0 || cap_entries <= 0) return;
+     if (exl3_family(L.gu_type)) {   // the EXL3 types have their own kernels and no clamp or softcap
+         basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no clamped or softcap variant", L.gu_type);
+-        std::exit(1);
+-    }
+-    if (L.n_ff % 32 != 0) { basalt::log::error("basalt", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); std::exit(1); }
++        throw std::runtime_error("T161 invalid kernel arguments");
++    }
++    if (L.n_ff % 32 != 0) { basalt::log::error("basalt", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); throw std::runtime_error("T161 invalid kernel arguments"); }
+     cudaStream_t s = (cudaStream_t) stream;
+     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
+     float* gate = (float*) scratch;
+@@ -506,7 +511,7 @@
+                            !mxfp4_gu_relu2_halfwarp_usable(L) || !mxfp4_down_staged_usable(L) ||
+                            L.up_off || L.down_off != 1671168 || L.bytes != 3342336)) {
+         basalt::log::error("basalt", "native_expert_grouped: invalid MXFP4 sector layout");
+-        std::exit(1);
++        throw std::runtime_error("T161 invalid kernel arguments");
+     }
+     // a column-major W_down: relu2 writes the nonzero-code masks into h's place (h is not used by the gateless path;
+     // the masks are 1/32 of it) and the sparse down kernel reads them
+@@ -516,12 +521,13 @@
+         basalt::log::error("basalt", "native_expert_grouped: a column-major MXFP4 down (n_embd %lld, n_ff %lld, type %d) "
+                            "needs the gateless sparse kernel and the default kernels", (long long) L.n_embd,
+                            (long long) L.n_ff, L.d_type);
+-        std::exit(1);
++        throw std::runtime_error("T161 invalid kernel arguments");
+     }
+     const bool sm90 = sm90_usable((const void*) native_gu_stream_kernel<40, 2>);
+     const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
+     // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
+     // capacities, including entry capacity so padded small plans with few entries still fall back.
++    if constexpr (CLAMP) t161::need(chain, "missing dependent launch chain");
+     const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8 &&
+                               (cap_groups >= 4 || cap_entries >= 4 * cap_groups);
+     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
+@@ -542,7 +548,7 @@
+     if (g_exp_phase != 2) {
+     if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
+         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
+-        std::exit(1);
++        throw std::runtime_error("T161 invalid kernel arguments");
+     }
+     // a gateless MXFP4 expert of latent 768: up rows, squared ReLU and q8_1 (and the sparse down's masks) in one kernel
+     const bool fused_relu2 = ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
+@@ -558,7 +564,7 @@
+         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
+             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
+                                L.gu_type, L.up_type);
+-            std::exit(1);
++            throw std::runtime_error("T161 invalid kernel arguments");
+         }
+         const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y);
+         switch (L.gu_type * 100 + L.up_type) {
+@@ -566,7 +572,7 @@
+             native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+             GU_MIX(GU_MIX_CASE)
+ #undef GU_MIX_CASE
+-            default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
++            default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); throw std::runtime_error("T161 invalid kernel arguments");
+         }
+     } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide &&
+                cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
+@@ -579,13 +585,13 @@
+ #define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, rows2, mxfp4_cpasync); break;
+         GU_FMTS(GU_CASE)
+ #undef GU_CASE
+-        default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
++        default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); throw std::runtime_error("T161 invalid kernel arguments");
+     }
+     check("native_expert_grouped/gu");
+     const int64_t n_ffk = down_k(L.d_type, L.n_ff);
+     if (n_ffk != L.n_ff && ACT != Act::Gelu) {
+         basalt::log::error("basalt", "native_expert_grouped: an MXFP8 down at n_ff %lld needs the GELU gate", (long long) L.n_ff);
+-        std::exit(1);
++        throw std::runtime_error("T161 invalid kernel arguments");
+     }
+     const long long nh = (long long) cap_entries * (ACT == Act::Gelu ? n_ffk : L.n_ff);
+     const bool sw_v1 = v1;
+@@ -621,10 +627,11 @@
+             swiglu_softcap_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
+                 gate, up, grp_start, n_groups, (int) L.n_ff, L.gate_softcap, L.up_softcap, hq);
+     } else if constexpr (CLAMP) {
+-        if (chain)
++        if (chain) {
++            t161::trace.clamp();
+             launch_dependent(swiglu_clamp_q8_1_entries_kernel<true>, dim3((unsigned) ((nh + 255) / 256)), s,
+                              (const float*) gate, (const float*) up, grp_start, n_groups, (int) L.n_ff, limit, hq);
+-        else
++        } else
+             swiglu_clamp_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
+                 gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
+     } else if (sw_v1) {
+@@ -668,7 +675,7 @@
+ #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync); break;
+         D_FMTS(DOWN_CASE)
+ #undef DOWN_CASE
+-        default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); std::exit(1);
++        default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); throw std::runtime_error("T161 invalid kernel arguments");
+     }
+     check("native_expert_grouped/down");
+ }
+@@ -683,7 +690,7 @@
+         if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f) {
+             basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, softcap or gateless form",
+                                L.gu_type);
+-            std::exit(1);
++            throw std::runtime_error("T161 invalid kernel arguments");
+         }
+         exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+                             (const float*) x_q8_1, scratch, out, stream, grid_groups, L.swiglu_limit);
+@@ -723,13 +730,12 @@
+                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                                    const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
+                                    void* scratch, float* out, void* stream, int64_t grid_groups) {
+-    if (exl3_family(L.gu_type)) {
+-        exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
+-                            (const float*) x_q8_1, scratch, out, stream, grid_groups, swiglu_limit);
+-        return;
+-    }
++    t161::shape(L, swiglu_limit, cap_groups, cap_entries, grid_groups);
++    t161::defaults(g_old_kernels, g_grouped_v1, g_gu2, g_exp_phase, t_dependents);
++    t161::trace.begin(L.gu_type);
+     grouped_impl<Act::Clamp>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch,
+                              out, stream, grid_groups, swiglu_limit);
++    t161::trace.finish();
+ }
+ 
+ namespace {
+--- a/src/kernels/cuda/iq_kernels_vecdot.cuh
++++ b/src/kernels/cuda/iq_kernels_vecdot.cuh
+@@ -24,7 +24,7 @@
+ 
+ void check(const char* what) {
+     const cudaError_t e = cudaGetLastError();
+-    if (e != cudaSuccess) { basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
++    t161::checked(e, what);
+ }
+ 
+ // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
+--- a/src/kernels/cuda/gu2.cuh
++++ b/src/kernels/cuda/gu2.cuh
+@@ -504,7 +504,7 @@
+     cfg.stream = s;
+     cfg.attrs = at;
+     cfg.numAttrs = 1;
+-    (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
++    t161::checked(cudaLaunchKernelEx(&cfg, kernel, args...), "cudaLaunchKernelEx");
+ }
+ 
+ template<typename... KArgs, typename... Args>
+--- a/src/kernels/cuda/iq_kernels_launch.cuh
++++ b/src/kernels/cuda/iq_kernels_launch.cuh
+@@ -68,20 +68,21 @@
+ // launches and TMA/mbarrier stream stages; an sm_89 (-DPEER_ADA=ON) or sm_86/sm_80 (-DPEER_AMPERE=ON) peer card
+ // takes plain launches and the tile kernels.
+ bool sm90_usable(const void* func) {
+-    static std::atomic<int> ok[64];   // per device: 0 unknown, 1 yes, 2 no
+-    int dev = 0;
+-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+-    int v = ok[dev].load(std::memory_order_acquire);
+-    if (v == 0) {
+-        int major = 0;
++    // One admitted device and host thread for the lifetime of this probe.
++    static thread_local bool verified = false;
++    int dev = -1;
++    t161::checked(cudaGetDevice(&dev), "cudaGetDevice");
++    t161::need(dev == 0, "unexpected CUDA ordinal");
++    if (!verified) {
++        int major = 0, minor = 0;
+         cudaFuncAttributes fa{};
+-        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+-                       major >= 9 && cudaFuncGetAttributes(&fa, func) == cudaSuccess;
+-        if (!q) (void) cudaGetLastError();
+-        v = q && fa.ptxVersion >= 90 && fa.binaryVersion >= 90 ? 1 : 2;
+-        ok[dev].store(v, std::memory_order_release);
+-    }
+-    return v == 1;
++        t161::checked(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "CC major");
++        t161::checked(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev), "CC minor");
++        t161::checked(cudaFuncGetAttributes(&fa, func), "cudaFuncGetAttributes");
++        t161::image(major, minor, fa.ptxVersion, fa.binaryVersion);
++        verified = true;
++    }
++    return true;
+ }
+ // IQ3_XXS gate/up on int8 tensor cores (1), or only for the calls whose caller asks (2): off (0)
+ constexpr int g_gu_mma = 0;
+@@ -200,7 +201,10 @@
+         if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 160))) {
+             const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), grid.y);
+             if (gu2_usable(L)) native_gu2_kernel<TG><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+-            else native_gu2_kernel<TG, TG, 160><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++            else {
++                if constexpr (TG == 19) t161::trace.gu(19);
++                native_gu2_kernel<TG, TG, 160><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++            }
+             return;
+         }
+     }
+@@ -261,7 +265,10 @@
+             return;
+         }
+         native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+-    } else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++    } else {
++        if constexpr (TG == 39) t161::trace.gu(39);
++        native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
++    }
+ }
+ 
+ // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
+@@ -289,7 +296,10 @@
+                 return;
+             }
+         }
+-        if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        if (dep) {
++            if constexpr (TD == 19) t161::trace.down(19);
++            launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        }
+         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     }
+     else if constexpr (TD == 39) {
+@@ -314,7 +324,10 @@
+             else native_down_staged_kernel<false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+             return;
+         }
+-        if (dep) launch_dependent(native_down_multi_kernel<39, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        if (dep) {
++            t161::trace.down(39);
++            launch_dependent(native_down_multi_kernel<39, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        }
+         else native_down_multi_kernel<39><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+     }
+     else if (dep) launch_dependent(native_down_multi_kernel<TD, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);

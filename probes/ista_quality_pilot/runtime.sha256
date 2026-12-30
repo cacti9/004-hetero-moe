@@ -1,0 +1,12 @@
+f5fc7380f2ae46fa4053a64be04e7b98109f1066a4bbfff3c37042488aa0be0e  /usr/lib/libstdc++.so.6
+c4ffbff821afaa0fdf871390db8b4e7dfed32a3f35b4fb5f66855009476971e8  /usr/lib/libm.so.6
+e618cb9c90c2eb3a1dad1cfea5b6c1eebcf2e799ad805976f4ae47bdd61c716a  /usr/lib/libgcc_s.so.1
+79e49ff45c40ad03f95b220a70eb80acf61f04b230711f8a94cec2db0dfe7b13  /usr/lib/libc.so.6
+2dcb0d5e2c3809af1b4dc9ed311d67d6d6541ace2519b36434797d2f20c14cb5  /usr/lib/ld-linux-x86-64.so.2
+c53c4a75bb119ff8c32098992d3bdbabec1e53ce9caed5c9d6e78a71840ab392  /usr/lib/libcuda.so.1
+0e271a6f1e5f6aeb2cffb25a647553ed0ed6072b778fde0d58706e3b6fb60288  /opt/cuda/lib64/libcublas.so.13
+1cc698c6bbbf740059113b72af412e8ddb73cfbc725a5bc158447bd0d1076749  /opt/cuda/lib64/libcublasLt.so.13
+4acb3b1defb9a2fc791b7e6a0a86fbec69577903b7df76bcca36e9375bce87c4  .scratch/T041/data/profiles/deepseek41-40x384.prof
+c19861de959fc354187296dfe07f14524781ca712d7a001610c7e71206294bcd  .scratch/T041/data/profiles/deepseek41-dspark-3x128.prof
+6ab5ab42ebfd1614939a0f53e487003ea4af55f88ef3661634629462383cb346  probes/ista_quality_pilot/pilot.py
+127bc21b374eb9988c6b3e55242acdbdf3292a119be51f59a50b9972978cdf49  scripts/ista_budget_guard.py

@@ -1,0 +1,9 @@
+# T299 — offline variable-cap arithmetic
+
+[Standalone C++17 helper](../probes/ista_variable_caps/caps.hpp) and [CPU test](../probes/ista_variable_caps/test.cpp); run `bash probes/ista_variable_caps/run.sh` from any working directory. [Result](../.scratch/T299/results.txt): passed with UBSan and libstdc++ assertions. The executable is confined to `.scratch/T299`.
+
+The helper accepts exactly the 40 per-layer blob byte values explicitly pinned from the [T049 v5 layout](../.scratch/T049/experts.layout), 384 ranks per layer, primary count 30–33, scalar RAM baseline 204, no peer and candidate RAM counts 150–222. This pins sizes, **not** a model, type identities, metadata, or actual rank ordering. The caller supplies and validates any expert ordering separately. Rank positions `[0,primary)` are primary, `[primary,primary+cap)` RAM and the remainder file; the spare is not an expert rank. Per-layer file counts, raw and 2 MiB-rounded allocations, totals and baseline are read-only through the API.
+
+For each layer both candidate and baseline charge `(RAM count + 1) × layer bytes`, including one spare, rounded independently to 2 MiB for padded charge. Both candidate totals must be at most their baseline totals and each saving must be at most 16 MiB, inclusive. Uniform 204 has raw total 61,326,028,800 B; this accounting excludes other allocator overhead. Checked unsigned arithmetic rejects overflow; invalid sizes, geometry, caps and rank coordinates reject. Tests include all primary boundaries, nonuniform equal-size exchange, over-budget and slack rejection, synthetic independent raw/padded bounds, alignment and overflow cases.
+
+This is an isolated deterministic planning convention, not a runtime binding, allocation measurement, performance result or claim that stock placement uses this exact policy. No device, engine, network, weights or vendor changes were involved.

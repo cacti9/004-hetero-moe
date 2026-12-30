@@ -1,0 +1,180 @@
+--- a/src/bh_gsq_device.h
++++ b/src/bh_gsq_device.h
+@@ -162,6 +162,8 @@
+ 
+     DeviceBenchResult benchmark_format(uint32_t fmt, uint32_t strips_per_tile, uint32_t k, uint32_t reps);
+     void park();
++    void echo(const void *in, void *out, uint32_t bytes);
++    void check_workers();
+ 
+ private:
+     struct Impl;
+--- a/src/bh_gsq_device.cpp
++++ b/src/bh_gsq_device.cpp
+@@ -52,6 +52,7 @@
+ } // namespace
+ 
+ struct BlackholeDevice::Impl {
++    bool active = false;
+     uint32_t fast_seq = 0u;
+     uint8_t *dma_buf = nullptr;
+     uint64_t dma_noc_addr = 0ull;
+@@ -136,7 +137,7 @@
+ 
+ BlackholeDevice::BlackholeDevice(uint32_t device_id) : id_(device_id), impl_(std::make_unique<Impl>()) {
+     const std::string path = "/dev/tenstorrent/" + std::to_string(device_id);
+-    impl_->fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
++    impl_->fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC | O_EXCL | O_NONBLOCK | O_NOFOLLOW);
+     if (impl_->fd < 0) {
+         throw std::runtime_error("Cannot open " + path);
+     }
+@@ -182,7 +183,7 @@
+             }
+         }
+     }
+-    if (!impl_->map0 || !impl_->map4 || impl_->size4 < BH_DRAM_CHANNELS * kBar4WindowBytes) {
++    if (!impl_->map0 || !impl_->map4 || impl_->size0 < (512ull<<20) || impl_->size4 < BH_DRAM_CHANNELS * kBar4WindowBytes) {
+         throw std::runtime_error("Missing BAR0/BAR4 mappings on " + path);
+     }
+ 
+@@ -201,12 +202,18 @@
+     const uint32_t rows_off = reg(0x110u);
+     auto translated_x = [&](uint32_t x) { return (reg(0x118u + (x / 6u) * 4u) >> ((x % 6u) * 5u)) & 31u; };
+ 
++    uint32_t usable = 0;
+     for (uint32_t y = 2u; y <= 11u; ++y) {
++        unsigned per_row = 0, seen = 0;
+         for (uint32_t x : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 10u, 11u, 12u, 13u, 14u, 15u, 16u}) {
+             const uint32_t phys = translated_x(x);
+             const bool skip = phys < 1u || phys > 16u || phys == 8u || phys == 9u ||
+                               (harvested & (1u << phys)) || (rows_off & (1u << y));
+             if (!skip) {
++                if (seen & (1u<<phys)) throw std::runtime_error("aliased Tensix column");
++                seen |= 1u<<phys;
++                ++usable;
++                if (++per_row > 12) continue; // preserve rectangular multicast and 5:3 GU
+                 const uint32_t coord = x | (y << 6);
+                 const size_t tidx = coords_.size();
+                 coords_.push_back(coord);
+@@ -216,15 +223,16 @@
+             }
+         }
+     }
+-    if (coords_.empty()) {
+-        throw std::runtime_error("No usable Tensix tiles discovered");
+-    }
++    std::fprintf(stderr, "GRID id=%u usable=%u selected=%zu harvested=%#x rows_off=%#x\n",id_,usable,coords_.size(),harvested,rows_off);
++    if (coords_.size()!=120) throw std::runtime_error("cannot supply 120 workers");
+     // Allocate 1 MiB physically contiguous pinned host DMA buffer for zero-MMIO fast inference I/O
+     tenstorrent_allocate_dma_buf dma{};
+     dma.in.requested_size = BH_DMA_TOTAL_BYTES;
+     dma.in.buf_index = 0;
+     dma.in.flags = TENSTORRENT_ALLOCATE_DMA_BUF_NOC_DMA;
+     if (::ioctl(impl_->fd, TENSTORRENT_IOCTL_ALLOCATE_DMA_BUF, &dma) == 0) {
++        if (dma.out.size != BH_DMA_TOTAL_BYTES || dma.out.noc_address < (4ull<<58) || (dma.out.noc_address & 4095))
++            throw std::runtime_error("bad KMD NoC mapping");
+         void *p = ::mmap(nullptr, dma.out.size, PROT_READ | PROT_WRITE, MAP_SHARED, impl_->fd,
+                          off_t(dma.out.mapping_offset));
+         if (p != MAP_FAILED) {
+@@ -232,18 +240,17 @@
+             impl_->dma_size = dma.out.size;
+             impl_->dma_noc_addr = dma.out.noc_address ? dma.out.noc_address : dma.out.physical_address;
+             std::memset(impl_->dma_buf, 0, impl_->dma_size);
+-            std::fprintf(stderr, "  [PCIe DMA] chip=%u mapped %u KiB host DMA buffer (noc_addr=0x%llx phys=0x%llx)\n",
+-                        id_, dma.out.size / 1024u, (unsigned long long)dma.out.noc_address,
+-                        (unsigned long long)dma.out.physical_address);
++            std::fprintf(stderr, "DMA id=%u mapped_kib=%u mode=KMD_NOC_DMA\n", id_, dma.out.size / 1024u);
+         }
+     } else {
+-        std::fprintf(stderr, "  [WARN] chip=%u ALLOCATE_DMA_BUF failed (%s), falling back to BAR0 MMIO\n",
+-                     id_, std::strerror(errno));
++        std::fprintf(stderr, "ALLOCATE_DMA_BUF failed (%s)\n", std::strerror(errno));
+     }
++    if (!impl_->dma_buf) throw std::runtime_error("DMA required");
+ }
+ 
+ BlackholeDevice::~BlackholeDevice() {
+     if (impl_) {
++        if (impl_->active) park();
+         if (impl_->dma_buf) ::munmap(impl_->dma_buf, impl_->dma_size);
+         if (impl_->map0) ::munmap(impl_->map0, impl_->size0);
+         if (impl_->map4) ::munmap(impl_->map4, impl_->size4);
+@@ -268,14 +275,15 @@
+ }
+ 
+ void BlackholeDevice::load_firmware(const uint8_t *fw_bytes, size_t fw_size) {
++    if (impl_->active || fw_size < 32 || fw_size > BH_CTRL_BASE) throw std::runtime_error("bad firmware");
++    impl_->active = true;
+     for (size_t t = 0; t < coords_.size(); ++t) {
+         impl_->write_reg(coords_[t], kSoftResetAddr, kAllRiscvReset);
+     }
+     for (size_t t = 0; t < coords_.size(); ++t) {
+-        uint8_t arc_save[BH_L1_ARC_SCRATCH_SIZE];
+-        read_tile_l1(t, BH_L1_ARC_SCRATCH_ADDR, arc_save, sizeof(arc_save));
+-        write_tile_l1(t, BH_FW_BASE, fw_bytes, fw_size);
+-        write_tile_l1(t, BH_L1_ARC_SCRATCH_ADDR, arc_save, sizeof(arc_save));
++        // Never touch the live ARC scratch at [16,32), even transiently.
++        write_tile_l1(t, BH_FW_BASE, fw_bytes, 16);
++        write_tile_l1(t, 32, fw_bytes+32, fw_size-32);
+ 
+         impl_->write_l1_u32(t, BH_SENTINEL_ADDR, 0u);
+         impl_->write_l1_u32(t, BH_GO_ADDR, 0u);
+@@ -420,9 +428,36 @@
+ }
+ 
+ void BlackholeDevice::park() {
++    if (!impl_->active) return;
+     for (size_t t = 0; t < coords_.size(); ++t) {
+         impl_->write_reg(coords_[t], kSoftResetAddr, kAllRiscvReset);
+     }
++    impl_->active = false;
++}
++
++void BlackholeDevice::check_workers() {
++    for (size_t t=0; t<coords_.size(); ++t) {
++        auto err=impl_->read_l1_u32(t,BH_ERROR_ADDR);
++        if (err || impl_->read_l1_u32(t,BH_STACK_CANARY_STATUS))
++            throw std::runtime_error("worker "+std::to_string(t)+" err="+hex32(err)+" or stack guard");
++    }
++}
++
++void BlackholeDevice::echo(const void *in, void *out, uint32_t bytes) {
++    if (!impl_->active || (bytes&63u) || !bytes || bytes>BH_INPUT_BYTES) throw std::runtime_error("echo size");
++    const uint32_t seq = ++impl_->fast_seq;
++    auto *done = reinterpret_cast<volatile uint32_t *>(impl_->dma_buf + BH_DMA_DONE_OFFSET);
++    std::memcpy(impl_->dma_buf + BH_DMA_IN_OFFSET,in,bytes);
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(2);
++    impl_->write_l1_u32(0,BH_CMD_ADDR,12);
++    impl_->write_l1_u32(0,BH_ARG0_ADDR,bytes);
++    impl_->write_l1_u32(0,BH_GO_ADDR,seq);
++    while (*done != seq) {
++        if (std::chrono::steady_clock::now()>until) throw std::runtime_error("DMA timeout err="+hex32(impl_->read_l1_u32(0,BH_ERROR_ADDR)));
++    }
++    std::atomic_thread_fence(std::memory_order_acquire);
++    std::memcpy(out,impl_->dma_buf+BH_DMA_OUT_OFFSET,bytes);
+ }
+ 
+ DeviceBenchResult BlackholeDevice::benchmark_format(uint32_t fmt, uint32_t strips_per_tile, uint32_t k, uint32_t reps) {
+--- a/src/brisc_bh_gsq.cpp
++++ b/src/brisc_bh_gsq.cpp
+@@ -8085,7 +8085,18 @@
+             const uint32_t arg1 = PHYS_RD32(BH_ARG1_ADDR);
+             const uint64_t t0 = wall_clock64();
+ 
+-            if (cmd == BH_CMD_EXEC_RUN_FAST && tile_idx == 0u) {
++            // P150 lab: device-initiated round trip within the one KMD-owned mapping.
++            if (cmd == 12u && tile_idx == 0u && arg0 && arg0 <= BH_INPUT_BYTES && !(arg0 & 63u)) {
++                const uint32_t host = PHYS_RD32(BH_HOST_PCIE_COORD_ADDR);
++                const uint64_t base = (uint64_t(PHYS_RD32(BH_HOST_DMA_HI_ADDR)) << 32) | PHYS_RD32(BH_HOST_DMA_LO_ADDR);
++                noc_read_wide_bulk(host, base + BH_DMA_IN_OFFSET, BH_INPUT_ADDR, arg0);
++                noc_write_wide_bulk(host, base + BH_DMA_OUT_OFFSET, BH_INPUT_ADDR, arg0);
++                noc_wait_writes();
++                PHYS_WR32(BH_DONE_BUF_ADDR, go);
++                FENCE_L1();
++                noc_write_wide_bulk(host, base + BH_DMA_DONE_OFFSET, BH_DONE_BUF_ADDR, 16u);
++                noc_wait_writes();
++            } else if (cmd == BH_CMD_EXEC_RUN_FAST && tile_idx == 0u) {
+                 exec_run_fast_master(arg0, arg1, go, n_tiles);
+             } else if (cmd == BH_CMD_MOE_LAYER && tile_idx == 0u) {
+                 exec_moe_layer_master(arg0, go, n_tiles);
